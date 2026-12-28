@@ -265,6 +265,49 @@ final class ScanCharacterTests: XCTestCase {
 }
 
 final class CustomStockTests: XCTestCase {
+    /// Memory follows its Fujifilm references: blue sky toward teal (never purple), clouds cream (never pink), and
+    /// neither a grey nor a shadow turning green or magenta.
+    func testMemorySkiesAreTealAndCloudsCream() {
+        func lab(_ scene: RGB) -> (l: Double, a: Double, b: Double) {
+            let y = LUT.transform(scene, FilmStock.memory.forRAW())
+            let c = RGB(LUT.srgbToLinear(y.x), LUT.srgbToLinear(y.y), LUT.srgbToLinear(y.z))
+            func f(_ t: Double) -> Double { t > 0.008856 ? cbrt(t) : 7.787 * t + 16.0 / 116 }
+            let x = f((0.4124 * c.x + 0.3576 * c.y + 0.1805 * c.z) / 0.95047)
+            let g = f(0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z)
+            let z = f((0.0193 * c.x + 0.1192 * c.y + 0.9505 * c.z) / 1.08883)
+            return (116 * g - 16, 500 * (x - g), 200 * (g - z))
+        }
+        let sky = lab(RGB(0.20, 0.33, 0.62)), hue = (atan2(sky.b, sky.a) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360)
+        XCTAssertGreaterThan(hue, 225); XCTAssertLessThan(hue, 252)
+        let cloud = lab(RGB(repeating: 0.75))
+        XCTAssertGreaterThan(cloud.b, 2); XCTAssertLessThan(cloud.b, 12)
+        XCTAssertLessThan(abs(cloud.a), 2.5)
+        XCTAssertGreaterThan(cloud.l, 74); XCTAssertLessThan(cloud.l, 88)       // soft, not burnt out
+        for v in [0.01, 0.04, 0.09, 0.18] { XCTAssertLessThan(abs(lab(RGB(repeating: v)).a), 4, "grey \(v)") }
+    }
+
+    /// Camera grain is one grey grain that holds its strength in the shadows; film grain has colour.
+    func testCameraGrainIsGreyAndHoldsInTheShadows() {
+        let e = CGRect(x: 0, y: 0, width: 512, height: 512)
+        func grain(_ v: CGFloat, _ stock: FilmStock) -> (strength: Double, colour: Double) {
+            let flat = CIImage(color: CIColor(red: v, green: v, blue: v)).cropped(to: e)
+            let out = FilmPipeline.grain(on: flat, stock: stock, user: 1, extent: e, short: 512)
+            var px = [Float](repeating: 0, count: 512 * 512 * 4)
+            CIContext().render(out, toBitmap: &px, rowBytes: 512 * 16, bounds: e, format: .RGBAf, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+            var sum = 0.0, sq = 0.0, colour = 0.0
+            for i in stride(from: 0, to: px.count, by: 4) {
+                let g = Double(px[i + 1]); sum += g; sq += g * g; colour += abs(Double(px[i]) - g)
+            }
+            let n = Double(px.count / 4)
+            return ((sq / n - sum / n * sum / n).squareRoot(), colour / n)
+        }
+        let mid = grain(0.45, .memory), dark = grain(0.15, .memory)
+        XCTAssertGreaterThan(mid.strength, 0.01)
+        XCTAssertLessThan(mid.colour, 0.002)
+        XCTAssertGreaterThan(dark.strength, mid.strength * 0.7)
+        XCTAssertGreaterThan(grain(0.45, .honey).colour, 0.005)
+    }
+
     func testNeutralCustomStockMatchesBase() {
         var c = CustomStock(); c.baseID = "coast"
         let s = c.stock, base = FilmStock.coast
@@ -290,7 +333,6 @@ final class CustomStockTests: XCTestCase {
         StockRegistry.set([c])
         defer { StockRegistry.set([]) }
         XCTAssertEqual(FilmStock.with(id: c.id)?.name, c.name)
-        XCTAssert(FilmStock.available.contains { $0.id == c.id })
         let round = try JSONDecoder().decode([CustomStock].self, from: JSONEncoder().encode([c]))
         XCTAssertEqual(round, [c])
     }
@@ -335,22 +377,6 @@ final class PortraitTests: XCTestCase {
         var o = DevelopOptions(); o.portraitLens = .swirl; o.blurAmount = 0.4; o.focusDepth = 0.7
         let back = try JSONDecoder().decode(DevelopOptions.self, from: JSONEncoder().encode(o))
         XCTAssertEqual(back.portraitLens, .swirl); XCTAssertEqual(back.blurAmount, 0.4); XCTAssertEqual(back.focusDepth, 0.7)
-    }
-}
-
-final class StockCodeTests: XCTestCase {
-    func testRoundTripAndPasteFromMessage() throws {
-        var c = CustomStock(); c.name = "Beach"; c.baseID = "coast"; c.warmth = 0.4; c.grain = 1.6
-        let code = try XCTUnwrap(StockCode.encode(c))
-        XCTAssert(code.hasPrefix("LTN1-")); XCTAssertLessThan(code.count, 400)
-        let back = try XCTUnwrap(StockCode.decode("Try my stock! \(code) 🎞"))
-        XCTAssertEqual(back.name, "Beach"); XCTAssertEqual(back.baseID, "coast"); XCTAssertEqual(back.warmth, 0.4)
-        XCTAssertNotEqual(back.id, c.id, "imports get a fresh id")
-    }
-
-    func testRejectsGarbage() {
-        XCTAssertNil(StockCode.decode("hello"))
-        XCTAssertNil(StockCode.decode("LTN1-notbase64!!"))
     }
 }
 
@@ -442,39 +468,6 @@ extension DoubleExposureTests {
         }
         XCTAssertEqual(v(Darkroom.superimpose(base, black, balance: 0.25)), 0.375, accuracy: 0.003)
         XCTAssertEqual(v(Darkroom.superimpose(base, black, balance: 0.75)), 0.125, accuracy: 0.003)
-    }
-}
-
-final class RollTrashTests: XCTestCase {
-    func testTrashRestoreAndPurge() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let rollDir = root.appendingPathComponent("Roll")
-        try FileManager.default.createDirectory(at: rollDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let base = "1795000000000"
-        for name in ["\(base)_honey.jpg", "\(base).neg.heic", "\(base).recipe.json"] { try Data([1]).write(to: rollDir.appendingPathComponent(name)) }
-        try "ASSET-1".write(to: rollDir.appendingPathComponent("\(base).photos"), atomically: true, encoding: .utf8)
-
-        let roll = RollStore(folder: rollDir)
-        let item = try XCTUnwrap(roll.items.first)
-        roll.trash(item)
-        XCTAssertTrue(roll.items.isEmpty)
-        XCTAssertTrue((try FileManager.default.contentsOfDirectory(atPath: rollDir.path)).isEmpty, "every file moves out")
-        XCTAssertEqual(roll.trashedPhotoLinks().first?.photosID, "ASSET-1")
-
-        roll.restore(base: base)
-        XCTAssertEqual(roll.items.map(\.base), [base])
-        XCTAssertTrue(roll.items[0].hasNegative)
-        XCTAssertTrue(roll.trashedPhotoLinks().isEmpty)
-
-        roll.trash(roll.items[0])
-        roll.purgeTrash(olderThan: 30)
-        XCTAssertEqual(roll.trashedPhotoLinks().count, 1, "recent trash is kept")
-        let marker = root.appendingPathComponent("RollTrash/\(base).trashed")
-        try ISO8601DateFormatter().string(from: Date().addingTimeInterval(-40 * 86_400)).write(to: marker, atomically: true, encoding: .utf8)
-        roll.purgeTrash(olderThan: 30)
-        XCTAssertTrue(roll.trashedPhotoLinks().isEmpty)
-        XCTAssertTrue((try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("RollTrash").path)).isEmpty)
     }
 }
 
@@ -611,7 +604,7 @@ final class RollDayTests: XCTestCase {
         let days = RollDay.group(items)
         XCTAssertEqual(days.map(\.key), ["2026-11-21", "2026-11-20"])
         XCTAssertEqual(days[0].items.count, 2)
-        XCTAssertEqual(days[1].title, "FRI 20 NOV")
+        XCTAssertEqual(days[1].title, "Fri 20 Nov")
     }
 }
 
@@ -744,7 +737,16 @@ final class DetailTests: XCTestCase {
         return Double(px[0] + px[1] + px[2])
     }
 
-    /// CRISP keeps more fine detail than VINTAGE; the negative round trip keeps nearly all of it.
+    /// Prints say which app made them; the ones from before the new name still count as ours.
+    func testPrintsCarryTheNameAndOldOnesStillCount() async throws {
+        let made = try await Darkroom.shared.develop(CapturedFrame(source: .image(SimulatedScene.capture, sceneReferred: false), metadata: [kCGImagePropertyTIFFDictionary as String: [kCGImagePropertyTIFFModel as String: "iPhone"]]), stock: .honey, options: DevelopOptions())
+        let written = (JPEGEncoder.metadata(of: made.jpeg)[kCGImagePropertyTIFFDictionary as String] as? [String: Any])?[kCGImagePropertyTIFFSoftware as String] as? String
+        XCTAssertEqual(written, "Caramel")
+        XCTAssertTrue(JPEGEncoder.wrote(written)); XCTAssertTrue(JPEGEncoder.wrote("Latent"))
+        XCTAssertFalse(JPEGEncoder.wrote("27.3")); XCTAssertFalse(JPEGEncoder.wrote(nil))
+    }
+
+    /// A photo taken with the old CRISP setting is still sharper; the negative round trip keeps nearly all of the detail.
     func testCrispIsSharperAndNegativesKeepDetail() async throws {
         var o = DevelopOptions(); o.aspect = .r3x2; o.grainAmount = 0; o.flareAmount = 0; o.halation = false
         o.date = Date(timeIntervalSince1970: 1_800_000_000)
@@ -810,6 +812,31 @@ final class LensRoutingTests: XCTestCase {
         XCTAssertEqual(pick(2, physical: true), .main)
         XCTAssertEqual(pick(6, physical: true), .tele)
         XCTAssertEqual(pick(4, physical: true), .main, "a 2× crop of the main camera stays on it")
+    }
+
+    /// iOS closes the app when asked for a photo straight off the sensor with any zoom, and 2× is the main camera zoomed in.
+    func testZeroIsNeverAskedOfAZoomedCamera() {
+        func can(_ zoom: CGFloat, base: CGFloat = 2, tele: Bool = true) -> Bool { CameraController.canTakeZero(lensZoom: zoom, baseZoom: base, hasTele: tele) }
+        XCTAssertTrue(can(1)); XCTAssertTrue(can(2)); XCTAssertTrue(can(6)); XCTAssertFalse(can(4), "2×")
+        XCTAssertFalse(can(4, tele: false)); XCTAssertFalse(can(6, tele: false), "no lens of its own there")
+        XCTAssertTrue(can(1, base: 1, tele: false), "a front camera, or a phone with one lens"); XCTAssertFalse(can(2, base: 1, tele: false))
+        // What can do it always has a camera of its own to do it on.
+        for zoom in [1, 2, 6] as [CGFloat] { XCTAssertNotEqual(pick(zoom, physical: can(zoom)), .virtual) }
+        XCTAssertEqual(pick(4, physical: can(4)), .virtual, "2× shoots as it does without Zero")
+    }
+
+    /// A photo the camera won't take comes back as a reason. It used to close the app.
+    func testARefusedPhotoDoesntCloseTheApp() {
+        final class Nobody: NSObject, AVCapturePhotoCaptureDelegate {}
+        let why = CameraController.request(AVCapturePhotoSettings(), from: AVCapturePhotoOutput(), delegate: Nobody())      // no camera behind it
+        XCTAssertNotNil(why); XCTAssertFalse(why?.isEmpty ?? true)
+    }
+
+    /// Macro off keeps the ultra-wide out, and nothing else: the main camera still helps the telephoto in the dark.
+    func testMacroOffKeepsOnlyTheUltraWideOut() {
+        let lenses: [AVCaptureDevice.DeviceType] = [.builtInUltraWideCamera, .builtInWideAngleCamera]
+        XCTAssertEqual(lenses.filter { CameraController.mayStandIn($0, macro: true) }, lenses)
+        XCTAssertEqual(lenses.filter { CameraController.mayStandIn($0, macro: false) }, [.builtInWideAngleCamera])
     }
 }
 
@@ -890,7 +917,7 @@ final class TolerantSaveTests: XCTestCase {
         let json = #"{"exposure":0,"grainAmount":1.7,"halation":true,"flare":true,"dateStamp":false,"frame":"white","date":800000000,"sceneReferred":true,"customStock":{"id":"custom-old","baseID":"honey"}}"#
         let r = try DevelopOptions.tolerant(from: Data(json.utf8), defaults: DevelopOptions())
         XCTAssertEqual(r.grainAmount, 1.7); XCTAssertEqual(r.frame, .white)
-        XCTAssertEqual(r.customStock?.id, "custom-old"); XCTAssertEqual(r.customStock?.name, "My Stock")
+        XCTAssertEqual(r.customStock?.id, "custom-old"); XCTAssertEqual(r.customStock?.name, CustomStock().name)
     }
 
     /// An unreadable recipe makes a re-develop stop, never overwrite the frame with blank settings.
@@ -907,7 +934,7 @@ final class TolerantSaveTests: XCTestCase {
 @MainActor
 final class AppFlowTests: XCTestCase {
     private func makeModel() async throws -> (AppModel, RollItem, URL) {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("Roll")
         let model = AppModel(roll: RollStore(folder: dir))
         var o = DevelopOptions(); o.aspect = .r3x2; o.grainAmount = 0; o.date = Date(timeIntervalSince1970: 1_800_000_000)
         let scene = SimulatedScene.capture.transformed(by: CGAffineTransform(scaleX: 0.25, y: 0.25))
@@ -936,7 +963,7 @@ final class AppFlowTests: XCTestCase {
         let (model, item, dir) = try await makeModel()
         defer { try? FileManager.default.removeItem(at: dir) }
         let work = Task { try await model.reprint(item, stock: .coast, syncPhotos: false) }
-        model.roll.delete(item)
+        model.delete([item])
         _ = await work.result
         let left = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasPrefix(item.base) }
         XCTAssertTrue(left.isEmpty, "nothing written back: \(left)")
@@ -1368,6 +1395,33 @@ final class PhysicalFilmTests: XCTestCase {
         XCTAssertEqual(odd.sd / even.sd, 1, accuracy: 0.15)
     }
 
+    /// Under a lamp the specks run from green-yellow to magenta-blue, as in lamp-lit scans and in daylight, not from orange to teal; and a warm
+    /// shadow, which has next to no blue, keeps its colour even at the highest grain.
+    func testLampGrainKeepsFilmsColours() throws {
+        let ctx = CIContext(options: [.workingColorSpace: lin]), film = try film, n = 256, e = CGRect(x: 0, y: 0, width: n, height: n)
+        try XCTSkipIf(film.c.lampSpeckle == nil, "no lamp speckle in this profile")
+        func pixels(_ grain: Double, _ v: [Double]) -> [[Double]] {
+            let patch = CIImage(color: CIColor(red: v[0], green: v[1], blue: v[2], alpha: 1, colorSpace: lin)!).cropped(to: e)
+            let out = film.develop(patch, micronsPerPixel: 10, grain: grain, seed: 3, context: ctx, labCorrection: false, autoLevel: false, daylight: 0)
+            var px = [Float](repeating: 0, count: n * n * 4)
+            ctx.render(out, toBitmap: &px, rowBytes: n * 16, bounds: e, format: .RGBAf, colorSpace: lin)
+            return stride(from: 0, to: px.count, by: 4).map { i in (0..<3).map { Double(px[i + $0]) } }
+        }
+        func lab(_ v: [Double]) -> [Double] {
+            var o = [0.0, 0, 0]; _ = PhysicalFilm.Tint.lab(v.map { max(0, $0) }) { l, a, b in o = [l, a, b]; return (l, a, b) }; return o
+        }
+        func mean(_ x: [[Double]]) -> [Double] { (0..<3).map { k in x.map { $0[k] }.reduce(0, +) / Double(x.count) } }
+        for v in [[0.075, 0.03, 0.009], [0.45, 0.3, 0.15]] {                // a warm shadow, and a lit wall, which turned olive at the highest grain
+            let clean = lab(mean(pixels(0, v)))
+            for grain in [1.0, 2] {
+                let px = pixels(grain, v), whole = lab(mean(px)), specks = px.map(lab), m = mean(specks)
+                XCTAssertEqual(whole[1], clean[1], accuracy: 2, "red-green at \(grain) on \(v)"); XCTAssertEqual(whole[2], clean[2], accuracy: 2, "yellow-blue at \(grain) on \(v)")
+                let ab = specks.map { ($0[1] - m[1]) * ($0[2] - m[2]) }.reduce(0, +), aa = specks.map { pow($0[1] - m[1], 2) }.reduce(0, +), bb = specks.map { pow($0[2] - m[2], 2) }.reduce(0, +)
+                XCTAssertLessThan(ab / (aa * bb).squareRoot(), 0, "direction at \(grain) on \(v)"); XCTAssertGreaterThan((aa / Double(px.count)).squareRoot(), 0.3)
+            }
+        }
+    }
+
     /// The grain carries colour at every tone, without tinting the area it sits on.
     func testGrainHasColourButNoTint() throws {
         let ctx = CIContext(options: [.workingColorSpace: lin]), film = try film, e = CGRect(x: 0, y: 0, width: 192, height: 192)
@@ -1516,9 +1570,9 @@ final class PhysicalFilmTests: XCTestCase {
         return PhysicalFilm(c: try JSONDecoder().decode(PhysicalFilm.Constants.self, from: JSONSerialization.data(withJSONObject: json)),
                             lutA: base.lutA, lutS: base.lutS, lutC: base.lutC)
     }
-    private func pixels(_ f: PhysicalFilm, _ scene: CIImage, _ at: [(Int, Int)], daylight: Double = 1, clip: Double? = nil) -> [SIMD3<Double>] {
+    private func pixels(_ f: PhysicalFilm, _ scene: CIImage, _ at: [(Int, Int)], daylight: Double = 1, sunlight: Double = 0, clip: Double? = nil) -> [SIMD3<Double>] {
         let ctx = CIContext(options: [.workingColorSpace: lin])
-        let out = f.develop(scene, micronsPerPixel: 30, grain: 0, seed: 1, context: ctx, labCorrection: false, clipLuminance: clip, daylight: daylight)
+        let out = f.develop(scene, micronsPerPixel: 30, grain: 0, seed: 1, context: ctx, labCorrection: false, clipLuminance: clip, daylight: daylight, sunlight: sunlight)
         return at.map { x, y in
             var px = [Float](repeating: 0, count: 4)
             ctx.render(out, toBitmap: &px, rowBytes: 16, bounds: CGRect(x: x, y: y, width: 1, height: 1), format: .RGBAf, colorSpace: lin)
@@ -1539,6 +1593,80 @@ final class PhysicalFilmTests: XCTestCase {
         XCTAssertEqual(on[2].y, off[2].y, accuracy: 0.02, "the white cloud")
     }
 
+    /// A sunset metered on the sun itself, stops too dark: its faintly yellow sky isn't taken for foliage and printed olive. The same sunset
+    /// exposed normally, a backlit frame with a white sky, and a dark frame that isn't in sunlight print as they did.
+    func testDarkSunsetDoesntTurnGreen() throws {
+        func scene(_ k: Double, sky: Double = 0.036) -> CIImage {
+            let tint = CIColor(red: 1.06 * sky * k, green: sky * k, blue: 0.8 * sky * k, colorSpace: lin)!
+            return fill(0.0012 * k, CGRect(x: 0, y: 0, width: 600, height: 380)).composited(over: fill(3 * k, CGRect(x: 280, y: 400, width: 30, height: 30)))
+                .composited(over: CIImage(color: tint).cropped(to: CGRect(x: 0, y: 0, width: 600, height: 600)))
+        }
+        func lab(_ v: SIMD3<Double>) -> [Double] {
+            var o = [0.0, 0, 0]; _ = PhysicalFilm.Tint.lab([v.x, v.y, v.z]) { l, a, b in o = [l, a, b]; return (l, a, b) }; return o
+        }
+        let old = try varied(["starvedPlain": 0]), new = try varied(["starvedPlain": 1]), at = [(100, 540)]
+        let was = lab(pixels(old, scene(1), at, sunlight: 1)[0]), now = lab(pixels(new, scene(1), at, sunlight: 1)[0])
+        XCTAssertLessThan(was[1], -1.5, "the fault this guards against"); XCTAssertGreaterThan(now[1], was[1] * 0.5)
+        XCTAssertEqual(now[0], was[0], accuracy: 1.5, "as dark as it was")
+        for (name, s, sun) in [("exposed normally", scene(12), 1.0), ("a white sky", scene(1, sky: 3), 1), ("no sunlight", scene(1), 0)] {
+            for (a, b) in zip(pixels(old, s, at, sunlight: sun), pixels(new, s, at, sunlight: sun)) {
+                for k in 0..<3 { XCTAssertEqual(a[k], b[k], accuracy: 1e-4, name) }
+            }
+        }
+        var o = DevelopOptions(); o.sceneReferred = true; o.lightCast = [1.09, 1.04, 0.87]; o.sceneEV = 19
+        XCTAssertEqual(FilmPipeline.sunlight(o), 1, accuracy: 0.01); o.sceneEV = 7; XCTAssertEqual(FilmPipeline.sunlight(o), 0)
+        o.sceneEV = nil; XCTAssertEqual(FilmPipeline.sunlight(o), 0); o.sceneEV = 19; o.flashFired = true; XCTAssertEqual(FilmPipeline.sunlight(o), 0)
+    }
+
+    /// White sheets in blue window shade printed teal: the turn fitted on skies reached every blue. Dark blues, and every blue in a scene
+    /// lit by shade alone, stay slate, never lavender. Sky blue in ordinary daylight is as it was.
+    func testBlueShadeDoesntTurnTeal() {
+        func tint(shade: Double, blueLight: Double) -> PhysicalFilm.Tint {
+            var t = PhysicalFilm.Tint(); t.vibrance = 0.5; t.skyTurn = 9; t.skyWeakTurn = 6; t.skyPale = 0.65; t.shadeBlue = shade; t.blueLight = blueLight; return t
+        }
+        func printed(_ t: PhysicalFilm.Tint, _ l: Double, _ hue: Double, _ c: Double) -> (hue: Double, chroma: Double) {
+            let (a, b) = t.applyLab(l, c * cos(hue * .pi / 180), c * sin(hue * .pi / 180)), o = t.deepen(l, a, b)
+            return ((atan2(o.2, o.1) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360), (o.1 * o.1 + o.2 * o.2).squareRoot())
+        }
+        let old = tint(shade: 0, blueLight: 0), now = tint(shade: 1, blueLight: 0), room = tint(shade: 1, blueLight: 1)
+        XCTAssertLessThan(printed(old, 45, 256, 16).hue, 248, "the fault this guards against")
+        for l in stride(from: 25.0, through: 75, by: 10) {
+            let p = printed(room, l, 256, 16); XCTAssertGreaterThan(p.hue, 254, "L* \(l)"); XCTAssertLessThan(p.hue, 264, "lavender at L* \(l)")
+            XCTAssertLessThan(p.chroma, printed(old, l, 256, 16).chroma)
+        }
+        XCTAssertGreaterThan(printed(now, 28, 256, 16).hue, 254)
+        for l in [58.0, 70, 85] { for h in [245.0, 256, 265] {
+            XCTAssertEqual(printed(now, l, h, 18).hue, printed(old, l, h, 18).hue, accuracy: 1e-9, "a sky"); XCTAssertEqual(printed(now, l, h, 18).chroma, printed(old, l, h, 18).chroma, accuracy: 1e-9)
+        } }
+        for h in [40.0, 90, 130] { XCTAssertEqual(printed(room, 40, h, 20).hue, printed(old, 40, h, 20).hue, accuracy: 1e-9, "only blues") }
+    }
+
+    /// The warmest bulbs print skin and walls calmer, and golden instead of pink; paint and lamp glow keep more, greys stay grey, and
+    /// nothing jumps (a hand has a wide spread of strengths, and a sharp limit once split hands into patches).
+    func testWarmestBulbsPrintCalmerNotPinker() {
+        let n = 33, cube = PhysicalFilm.hotCube(from: 0.8, to: 0.64, keep: [0.6, 0.85], gold: 3).withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+        let plain = PhysicalFilm.hotCube(from: 0.8, to: 0.8, keep: [0, 0], gold: 0).withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+        func lch(_ data: [Float], _ r: Int, _ g: Int, _ b: Int) -> (l: Double, c: Double, h: Double) {
+            let i = ((b * n + g) * n + r) * 4; var out = (0.0, 0.0, 0.0)
+            _ = PhysicalFilm.Tint.lab((0..<3).map { let v = Double(data[i + $0]); return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }) { out = ($0, $1, $2); return ($0, $1, $2) }
+            return (out.0, (out.1 * out.1 + out.2 * out.2).squareRoot(), atan2(out.2, out.1) * 180 / .pi)
+        }
+        var skin = [Double](), paint = [Double](), glow = [Double]()
+        for b in 0..<n { for g in 0..<n { for r in 0..<n {
+            let old = lch(plain, r, g, b), new = lch(cube, r, g, b)
+            guard old.c > 1 else { XCTAssertLessThan(new.c, 1.5); continue }
+            XCTAssertLessThan(new.c, old.c * 1.02 + 0.5, "nothing gets stronger")
+            guard old.l > 30, old.l < 75, old.c > 25 else { continue }
+            if old.h > 55, old.h < 70, old.c < 58 { skin.append(new.c / old.c); XCTAssertGreaterThan(new.h, old.h - 0.5, "pinker"); XCTAssertLessThan(new.h, old.h + 7, "olive") }
+            if old.h > 25, old.h < 60, old.c > 72 { paint.append(new.c / old.c) }
+            if old.h > 78, old.h < 95, old.l > 60 { glow.append(new.c / old.c) }
+        } } }
+        func mean(_ v: [Double]) -> Double { v.reduce(0, +) / Double(max(1, v.count)) }
+        XCTAssertGreaterThan(min(skin.count, paint.count, glow.count), 5)
+        XCTAssertLessThan(mean(skin), 0.9); XCTAssertGreaterThan(mean(paint), mean(skin) + 0.04); XCTAssertGreaterThan(mean(glow), mean(skin) + 0.03)
+        for i in 0..<n { XCTAssertLessThan(lch(cube, i, i, i).c, 0.5, "a grey") }
+    }
+
     /// The sun glinting off a car roof leaves no orange blob; a lamp in the evening glows as it did.
     func testSunGlintsDontGlowLikeLamps() throws {
         let scene = fill(6, CGRect(x: 298, y: 298, width: 5, height: 5)).composited(over: fill(0.15, CGRect(x: 0, y: 0, width: 600, height: 600)))
@@ -1547,6 +1675,30 @@ final class PhysicalFilmTests: XCTestCase {
         XCTAssertGreaterThan(glow(full, 1), 0.02)
         XCTAssertLessThan(glow(less, 1), glow(full, 1) * 0.5)
         XCTAssertEqual(glow(less, 0), glow(full, 0), accuracy: 0.001)
+    }
+
+    /// The warmest bulbs leave next to no blue: they still read as lamplight (they used to be dropped, and printed as daylight), and no
+    /// warmer light reads cooler than a less warm one.
+    func testWarmestLampsStillReadAsLamps() throws {
+        func cast(_ gains: [Float]) -> [Double]? {
+            let shot = (0..<400).flatMap { i -> [Float] in let v = 0.05 + Float(i) / 1000; return [v, v, v, 1] }
+            let day = shot.enumerated().map { $0.offset % 4 == 3 ? 1 : $0.element * gains[$0.offset % 4] }
+            return Darkroom.lightCast(shot: shot, daylight: day)
+        }
+        let lamp = try XCTUnwrap(cast([1.6, 0.9, 0.5]))
+        XCTAssertEqual(lamp[2] / lamp[0], 0.5 / 1.6, accuracy: 0.001, "an ordinary lamp is as measured")
+        // as measured on an iPhone RAW balanced for 2800, 2600, 2400, 2200, 2000 and 1800 K
+        let bulbs: [[Float]] = [[1.895, 0.794, 0.311], [2.034, 0.719, 0.247], [2.179, 0.631, 0.19], [2.322, 0.536, 0.142], [2.449, 0.446, 0.104], [2.536, 0.384, 0.08]]
+        let ratios = try bulbs.map { b -> Double in
+            let c = try XCTUnwrap(cast(b), "\(b)")
+            XCTAssertEqual(c.reduce(0, +), 3, accuracy: 0.001)
+            XCTAssertEqual(FilmPipeline.daylightShare(c), 0)
+            XCTAssertTrue(c.allSatisfy { $0 > 0.1 && $0 < 10 }, "what the film accepts: \(c)")
+            return c[2] / c[0]
+        }
+        XCTAssertTrue(zip(ratios, ratios.dropFirst()).allSatisfy { $0 >= $1 - 1e-6 }, "\(ratios)")
+        XCTAssertNotNil(cast([2.6, 0.5, -0.02]), "blue past the edge of what the screen's colours can hold")
+        XCTAssertNil(Darkroom.lightCast(shot: [Float](repeating: 0, count: 1600), daylight: [Float](repeating: 0, count: 1600)), "a black frame tells nothing")
     }
 
     /// A wall lit by a lamp keeps the tone its negative holds: brighter still prints brighter. The room and daylight are as they were.
@@ -1570,9 +1722,9 @@ final class PhysicalFilmTests: XCTestCase {
         let steps = stride(from: 0.5, through: 4, by: 0.1).map { f.c.plainGrain(asked: $0) * $0 }
         XCTAssertTrue(zip(steps, steps.dropFirst()).allSatisfy { $0 < $1 }, "more is still more")
         let ctx = CIContext(options: [.workingColorSpace: NSNull()])
-        func weight(_ tone: CIImage) -> Double {
+        func weight(_ tone: CIImage, pale: Double = 0) -> Double {
             var px = [Float](repeating: 0, count: 4)
-            ctx.render(f.plainWeight(tone, um: 10, kept: 0.7, extent: r), toBitmap: &px, rowBytes: 16, bounds: CGRect(x: 200, y: 200, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+            ctx.render(f.plainWeight(tone, um: 10, kept: 0.7, pale: pale, extent: r), toBitmap: &px, rowBytes: 16, bounds: CGRect(x: 200, y: 200, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
             return Double(px[0])
         }
         func flat(_ v: Double) -> CIImage { CIImage(color: CIColor(red: v, green: v, blue: v)).cropped(to: r) }
@@ -1580,6 +1732,11 @@ final class PhysicalFilmTests: XCTestCase {
         XCTAssertEqual(weight(flat(0.85)), 1, accuracy: 0.01, "a white wall"); XCTAssertEqual(weight(flat(0.1)), 1, accuracy: 0.01, "deep shadow")
         let checks = CIFilter(name: "CICheckerboardGenerator", parameters: ["inputWidth": 6, "inputColor0": CIColor(red: 0.36, green: 0.36, blue: 0.36), "inputColor1": CIColor(red: 0.48, green: 0.48, blue: 0.48)])!.outputImage!.cropped(to: r)
         XCTAssertEqual(weight(checks), 1, accuracy: 0.02, "texture")
+        // open sky in daylight takes it too; a wall as it did, twigs against a sky and deep shadow not at all
+        XCTAssertEqual(weight(flat(0.85), pale: 1), 0.7, accuracy: 0.02, "open sky"); XCTAssertEqual(weight(flat(0.85), pale: 0.5), 0.85, accuracy: 0.02)
+        XCTAssertEqual(weight(flat(0.42), pale: 1), 0.7, accuracy: 0.02); XCTAssertEqual(weight(flat(0.1), pale: 1), 1, accuracy: 0.01)
+        let twigs = CIFilter(name: "CICheckerboardGenerator", parameters: ["inputWidth": 6, "inputColor0": CIColor(red: 0.7, green: 0.7, blue: 0.7), "inputColor1": CIColor(red: 0.85, green: 0.85, blue: 0.85)])!.outputImage!.cropped(to: r)
+        XCTAssertEqual(weight(twigs, pale: 1), 1, accuracy: 0.02, "twigs")
     }
 
     /// A green tinge in a grey is a cast: it's eased, not brought out. Grass, warm and cool greys stay, and colours don't jump as they strengthen.

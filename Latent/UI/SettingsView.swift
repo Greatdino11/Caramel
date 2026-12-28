@@ -3,309 +3,222 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    @State private var usage = RollStore.Usage()
-    @State private var confirmDiscard: Int??
-    @State private var archiveURL: URL?
-    @State private var archiveStatus: String?
-    @State private var importing = false
+    @State private var usage: RollStore.Usage?
+    @State private var undeveloped = 0
+    @State private var owedBytes: Int64 = 0
+    @State private var sendingOwed = false
+    /// Why the waiting photos couldn't go, the last time.
+    @State private var owedProblem: String?
+    @State private var confirmForget = false
+    @State private var confirmClose = false
+    @State private var notificationsOff = false
+    /// The packed roll was handed on, so it's all right to let go of it.
+    @State private var kept: URL?
+    @State private var page: Page?
+    @AppStorage(LastBackup.key) private var lastBackup = 0.0
+
+    enum Page: String, Identifiable, Hashable {
+        case camera, photos, storage, deleted, help
+        var id: Self { self }
+    }
 
     var body: some View {
         @Bindable var prefs = model.prefs
         NavigationStack {
-            Form {
+            List {
+                attention
                 Section {
-                    NavigationLink("Stocks & random pool") { StockManagerView() }
-                } header: { Text("Film") } footer: {
-                    Text("Grain, flare, halation, leaks, dust, borders, the portrait lens and 48MP are on the camera: tap LOOK on the viewfinder (or swipe up on the stocks). Long-press a stock for its options; + at the end of the stocks makes a new one or adds one from a code.")
-                }
+                    link(.camera, "camera", "Camera")
+                    link(.photos, "photo.on.rectangle", "Photos", value: !model.prefs.saveToPhotos ? "Off" : model.behindInPhotos > 0 && !model.photosIsOff ? "\(model.behindInPhotos) to update" : nil)
+                }.onPanel()
                 Section {
-                    Picker("Aspect ratio", selection: $prefs.aspect) {
-                        ForEach(AspectRatio.allCases) { Text($0.label).tag($0) }
-                    }
-                    Toggle("Grid", isOn: $prefs.showGrid)
-                    Toggle("Level", isOn: $prefs.showLevel)
-                    Toggle("Light meter", isOn: $prefs.showMeter)
-                    Toggle("Full-screen reveal", isOn: $prefs.bigReveal)
-                    Toggle("Haptics", isOn: $prefs.haptics)
-                    Toggle("Film advance sound", isOn: $prefs.advanceSound)
-                } header: { Text("Capture") } footer: {
-                    Text("The volume buttons also take a photo. Double-tap the viewfinder to switch cameras; long-press it to lock focus and exposure (tap to unlock). Full-screen reveal shows each frame developing (in Random mode, that's when you find out the stock).")
-                }
-                Section {
-                    Toggle("Tag location", isOn: $prefs.saveLocation)
-                        .onChange(of: prefs.saveLocation) { model.updateSensors() }
-                    if prefs.saveLocation, model.location.denied {
-                        Text("Location access is off for Latent in Settings.").font(.footnote).foregroundStyle(.orange)
-                    }
-                }
-                Section {
-                    Toggle("Save to Photos", isOn: $prefs.saveToPhotos)
-                    Toggle("Keep the original underneath", isOn: $prefs.saveOriginal).disabled(!prefs.saveToPhotos)
-                    Toggle("Photographic Styles in Photos (beta)", isOn: $prefs.stylesInPhotos).disabled(!prefs.saveToPhotos)
-                        .onChange(of: prefs.stylesInPhotos) { _, on in Task { await Darkroom.shared.setStylesInPhotos(on) } }
-                } header: { Text("Library") } footer: {
-                    Text("Each frame is one photo in your library: a standard-range (SDR) print that looks the same on every screen. Re-developing it on the roll updates that photo, and deleting it in Photos moves it off the roll to Storage ▸ Removed with Photos, where you can restore it (needs Full Access to Photos). Nothing there is deleted unless you do it. \"Keep the original underneath\" also stores the RAW (about 25 MB) so Edit ▸ Revert in Photos brings it back — but Photos shows that RAW in HDR, and apps like Lightroom may import it instead of your print. Leave it off for SDR-only photos. \"Photographic Styles in Photos\" saves new frames so Photos lets you change their Style (Edit ▸ Styles) on any iPhone; it stops working on a frame once you re-develop it. Portraits can always be re-focused in Photos (Edit ▸ Portrait).")
-                }
-                Section {
-                    LabeledContent("Prints", value: bytes(usage.prints))
-                    LabeledContent("Negatives (\(usage.negativeCount))", value: bytes(usage.negatives))
-                    Button("Export roll…") { exportRoll() }.disabled(model.roll.items.isEmpty)
-                    if let archiveURL {
-                        ShareLink(item: archiveURL) { Label("Share roll file", systemImage: "square.and.arrow.up") }
-                    }
-                    Button("Import roll…") { importing = true }
-                    if let archiveStatus { Text(archiveStatus).font(.footnote).foregroundStyle(.secondary) }
-                    NavigationLink {
-                        RemovedFramesView()
-                    } label: {
-                        LabeledContent("Removed with Photos", value: "\(model.roll.trashedFrames().count)")
-                    }
-                    Button("Discard negatives older than 30 days") { confirmDiscard = .some(30) }
-                        .disabled(usage.negativeCount == 0)
-                    Button("Discard all negatives", role: .destructive) { confirmDiscard = .some(nil) }
-                        .disabled(usage.negativeCount == 0)
-                } header: { Text("Storage") } footer: {
-                    Text("Negatives let you re-develop a frame later. Without one, a frame keeps its current print. Export roll packs every frame and negative into one file (AirDrop it or keep it in Files); Import roll adds them back, e.g. after reinstalling.")
-                }
-                if let secs = model.lastDevelopSeconds {
-                    LabeledContent("Last develop took", value: String(format: "%.1f s", secs))
-                }
-                Section {
-                    Text("There is no live preview of the film look. The viewfinder shows the plain scene, and each frame develops after you take it. On iPhones with ProRAW, Latent shoots RAW and skips the phone's own processing. Every frame keeps its negative, so you can re-develop it on another stock from the roll.")
-                        .font(.footnote).foregroundStyle(.secondary)
+                    link(.storage, "internaldrive", "Storage & backup", note: backupNote, value: usage.map { sizeText($0.total) })
+                    link(.deleted, "trash", "Deleted photos", value: usage.map { $0.deletedCount == 0 ? "None" : "\($0.deletedCount)" })
+                }.onPanel()
+                Section { link(.help, "book", "How Caramel works") }.onPanel()
+                thisCopy
+                Section {} footer: { plate }
+            }
+            .settingsList()
+            .settingsPage("Settings")
+            .navigationDestination(item: $page) { page in
+                switch page {
+                case .camera: CameraSettings()
+                case .storage: StorageView(kept: $kept)
+                case .deleted: DeletedFramesView()
+                case .help: HelpView()
+                case .photos: PhotosSettings()
                 }
             }
-            .onAppear { usage = model.roll.usage() }
-            .onDisappear {
-                // A roll file can be gigabytes: don't leave it behind in temporary storage.
-                if let archiveURL { try? FileManager.default.removeItem(at: archiveURL) }
-            }
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.item]) { result in
-                guard case .success(let url) = result else { return }
-                importRoll(url)
-            }
-            .confirmationDialog(confirmDiscard == .some(nil) ? "Discard every negative?" : "Discard negatives older than 30 days?",
-                                isPresented: Binding(get: { confirmDiscard != nil }, set: { if !$0 { confirmDiscard = nil } }),
-                                titleVisibility: .visible) {
-                Button("Discard", role: .destructive) {
-                    if case .some(let days) = confirmDiscard { model.roll.discardNegatives(olderThan: days) }
-                    usage = model.roll.usage()
-                }
-            } message: { Text("Those frames can't be re-developed afterwards. This can't be undone.") }
-            .navigationTitle("Settings")
-            .navigationBarTitleDisplayMode(.inline)
-            .safeAreaInset(edge: .bottom) {
+            .bottomBar {
                 // Close where the thumb already is (swipe down works too).
-                Button { dismiss() } label: {
-                    Text("Done").font(Theme.mono(15, .bold)).foregroundStyle(.black)
-                        .frame(maxWidth: .infinity).frame(height: 54)
-                        .background(Theme.amber, in: Capsule())
+                PrimaryButton("Done") { if case .ready(let url) = model.backup.stage, kept != url { confirmClose = true } else { dismiss() } }
+                    .confirmationDialog("The packed roll isn't saved yet", isPresented: $confirmClose, titleVisibility: .visible) {
+                        Button("Close without it", role: .destructive) { dismiss() }
+                        Button("Save it") { page = .storage }
+                    } message: { Text("Closing Settings removes the file. Your roll stays as it is.") }
+            }
+            .task(id: page) { await refresh() }
+        }
+        .tint(Theme.caramel)
+        .presentationBackground(Theme.body)
+        // Outside the stack: opening a page isn't leaving Settings.
+        .onDisappear { model.backup.leave() }
+        .interactiveDismissDisabled(model.backup.stage != .idle)
+        #if DEBUG
+        .onAppear {
+            let d = UserDefaults.standard
+            if d.integer(forKey: "trashed") > 0 { model.roll.trash(Array(model.roll.items.prefix(d.integer(forKey: "trashed"))), photoToo: false) }
+            if let name = d.string(forKey: "page") { page = Page(rawValue: name) }
+        }
+        #endif
+    }
+
+    private func refresh() async {
+        undeveloped = await model.waitingShots()
+        owedBytes = await model.owedSize()
+        usage = await model.roll.measured()
+    }
+
+    private func link(_ to: Page, _ symbol: String, _ name: String, note: String? = nil, value: String? = nil) -> some View {
+        Button { page = to } label: {
+            HStack(spacing: Space.s) {
+                SettingRow(symbol: symbol, name: name, note: note, value: value).frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.right").font(.system(.footnote, weight: .semibold)).foregroundStyle(Theme.dim).accessibilityHidden(true)
+            }
+            .contentShape(Rectangle())
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+    }
+
+    // MARK: what needs the user
+
+    private var state: Attention.State {
+        #if DEBUG
+        if UserDefaults.standard.string(forKey: "attention") == "off" { return .init(photosOff: true, owed: 3, owedBytes: 24_000_000, undeveloped: 1) }
+        if UserDefaults.standard.string(forKey: "attention") == "owed" { return .init(owed: 3, owedBytes: 24_000_000, expiry: Date() + 86_400) }
+        #endif
+        return .init(photosOff: model.photosIsOff, savesToPhotos: model.prefs.saveToPhotos, owed: model.owedToPhotos, owedBytes: owedBytes,
+                     behind: model.behindInPhotos, undeveloped: undeveloped, expiry: expiry)
+    }
+
+    @ViewBuilder private var attention: some View {
+        let all = Attention.needed(state)
+        if !all.isEmpty {
+            Section {
+                ForEach(all) { a in
+                    AttentionCard(attention: a, problem: a.kind == .owed ? owedProblem : nil) { buttons(a.kind) }
+                        .listRowInsets(.init(top: Space.xs, leading: 0, bottom: Space.xs, trailing: 0))
+                        .listRowBackground(Color.clear).listRowSeparator(.hidden)
                 }
-                .buttonStyle(.plain)
-                .padding(.horizontal, 22).padding(.top, 8).padding(.bottom, 4)
-                .background(.bar)
             }
         }
     }
 
-    private func exportRoll() {
-        archiveURL = nil
-        archiveStatus = "Packing the roll…"
-        let folder = model.roll.folderURL
-        let stocks = try? JSONEncoder().encode(model.prefs.customStocks)
-        Task {
-            do {
-                let url = try await Task.detached(priority: .userInitiated) { try RollArchive.export(from: folder, stocks: stocks) }.value
-                archiveURL = url
-                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                archiveStatus = "Ready (\(bytes(Int64(size)))). Tap Share roll file."
-            } catch {
-                archiveStatus = "Couldn't export: \(error.localizedDescription)"
-            }
-        }
-    }
-
-    private func importRoll(_ url: URL) {
-        archiveStatus = "Importing…"
-        let folder = model.roll.folderURL
-        Task {
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            do {
-                let (added, stocks) = try await Task.detached(priority: .userInitiated) { try RollArchive.importArchive(url, into: folder) }.value
-                // Bring along stocks the roll was shot on that this phone doesn't have yet.
-                if let stocks, let customs = try? CustomStock.tolerantList(from: stocks) {
-                    for c in customs where !model.prefs.customStocks.contains(where: { $0.id == c.id }) { model.prefs.save(c) }
+    @ViewBuilder private func buttons(_ kind: Attention.Kind) -> some View {
+        switch kind {
+        case .photosOff:
+            SmallButton("Allow access", .main, action: TurnedOff.openIOSSettings)
+            if state.owed > 0 { leaveOut }
+        case .owed:
+            SmallButton(sendingOwed ? "Adding…" : "Add now", .main, busy: sendingOwed) {
+                Task {
+                    sendingOwed = true
+                    let problem = await model.sendOwedToPhotos(), left = await model.owedSize()
+                    withAnimation(Motion.move) { (owedProblem, owedBytes, sendingOwed) = (problem, left, false) }
+                    if problem == nil { Feedback.success() } else { Feedback.refused() }
                 }
-                model.roll.reload()
-                usage = model.roll.usage()
-                archiveStatus = added == 0 ? "Nothing new to add." : "Added \(added) files to the roll."
-            } catch {
-                archiveStatus = error.localizedDescription
             }
+            leaveOut
+        case .undeveloped:
+            SmallButton(model.developingKept ? "Developing…" : "Develop now", .main, busy: model.developingKept) {
+                Task {
+                    await model.developKeptShots(again: true)
+                    let left = await model.waitingShots(), now = await model.roll.measured()
+                    withAnimation(Motion.move) { (undeveloped, usage) = (left, now) }
+                }
+            }
+        case .expiring:
+            SmallButton("Back up the roll", .main) { page = .storage }
         }
     }
 
-    private func bytes(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
+    private var leaveOut: some View {
+        SmallButton("Leave out") { confirmForget = true }.disabled(sendingOwed)
+            .confirmationDialog("Leave \(model.owedToPhotos == 1 ? "it" : "them") out of Photos?", isPresented: $confirmForget, titleVisibility: .visible) {
+                Button("Leave out", role: .destructive) {
+                    Task { await model.forgetOwed(); let left = await model.owedSize(); withAnimation(Motion.move) { owedBytes = left } }
+                }
+            } message: { Text("\(model.owedToPhotos == 1 ? "It stays" : "They stay") on Caramel's roll, and can still be saved from there. Originals kept to go underneath are deleted.") }
+    }
 
+    // MARK: groups
+
+    private var expiry: Date? {
+        #if DEBUG
+        if let days = UserDefaults.standard.string(forKey: "expires").flatMap(Double.init) { return Date() + days * 86_400 }
+        #endif
+        return AppExpiry.date
+    }
+
+    /// Only for copies that expire (installed from Xcode or SideStore).
+    @ViewBuilder private var thisCopy: some View {
+        @Bindable var prefs = model.prefs
+        if let expiry {
+            Section {
+                SettingRow(symbol: "hourglass", name: "Opens until \(AppExpiry.text(expiry))",
+                           note: "Install it again over the top, don't delete it")
+                    .accessibilityElement(children: .combine)
+                Toggle(isOn: $prefs.remindExpiry) { SettingRow(symbol: "bell", name: "Remind me the day before") }
+                    .onChange(of: prefs.remindExpiry) { _, on in
+                        Task {
+                            let set = await AppExpiry.setReminder(on, ask: true)
+                            withAnimation(Motion.snap) {
+                                if on { notificationsOff = !set }
+                                if !set { prefs.remindExpiry = false }
+                            }
+                        }
+                    }
+                if notificationsOff { TurnedOff(text: "Notifications are off for Caramel in iOS Settings.") }
+            }.onPanel()
+        }
+    }
+
+    private var backupNote: String {
+        switch model.backup.stage {
+        case .packing: "Packing the roll: \(Int(model.backup.fraction * 100))%"
+        case .importing: "Adding to the roll: \(Int(model.backup.fraction * 100))%"
+        case .ready: "The packed roll is ready to save"
+        case .idle: LastBackup.text(lastBackup)
+        }
+    }
+
+    /// At the foot, like the maker's mark on the bottom of a tin.
+    private var plate: some View {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        return VStack(spacing: Space.xs) {
+            CaramelMark(width: 60).padding(.bottom, Space.xs)
+            Text("Caramel \(version)").font(Theme.heading).foregroundStyle(Theme.soft)
+            if let s = model.lastDevelopSeconds {
+                Text("Last photo developed in \(s.formatted(.number.precision(.fractionLength(1)))) s").font(Theme.small).foregroundStyle(Theme.dim)
+            }
+        }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity).padding(.bottom, Space.s)
+        .accessibilityElement(children: .combine)
+    }
 }
 
-struct StockManagerView: View {
-    @Environment(AppModel.self) private var model
-    @State private var showPaste = false
-    @State private var pasteCode = ""
-    @State private var codeStatus: String?
+/// When a packed roll was last put somewhere, as far as Latent knows.
+enum LastBackup {
+    static let key = "lastBackup"
 
-    var body: some View {
-        let prefs = model.prefs
-        List {
-            Section {
-                ForEach(prefs.customStocks) { custom in
-                    NavigationLink {
-                        StockEditorView(custom: custom, isNew: false)
-                    } label: {
-                        HStack(spacing: 12) {
-                            HStack(spacing: 0) {
-                                ForEach(Array(LUT.chart.enumerated()), id: \.offset) { _, c in
-                                    let o = LUT.preview(c, custom.stock)
-                                    Rectangle().fill(Color(red: o.x, green: o.y, blue: o.z))
-                                }
-                            }
-                            .frame(width: 60, height: 10)
-                            .clipShape(RoundedRectangle(cornerRadius: 2))
-                            Text(custom.stock.displayName).font(Theme.mono(14, .bold))
-                        }
-                    }
-                }
-                NavigationLink {
-                    StockEditorView(custom: CustomStock(), isNew: true)
-                } label: {
-                    Label("New stock", systemImage: "plus.circle.fill").foregroundStyle(Theme.amber)
-                }
-                Button { pasteCode = ""; showPaste = true } label: {
-                    Label("Add from code", systemImage: "doc.on.clipboard").foregroundStyle(Theme.amber)
-                }
-                if let codeStatus { Text(codeStatus).font(.footnote).foregroundStyle(.secondary) }
-            } header: { Text("Your stocks") } footer: {
-                Text("Start from any stock and adjust colour, contrast and texture with a live preview. Your stocks appear in the camera, Random and the roll.")
-            }
-            Section {
-                ForEach(prefs.orderedStocks) { stock in
-                    let hidden = prefs.hiddenStocks.contains(stock.id)
-                    let inPool = prefs.randomPool.contains(stock.id)
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 0) {
-                                ForEach(Array(LUT.chart.enumerated()), id: \.offset) { _, c in
-                                    let o = LUT.preview(c, stock)
-                                    Rectangle().fill(Color(red: o.x, green: o.y, blue: o.z))
-                                }
-                            }
-                            .frame(width: 90, height: 10)
-                            .clipShape(RoundedRectangle(cornerRadius: 2))
-                            Text(stock.displayName).font(Theme.mono(14, .bold))
-                                .foregroundStyle(hidden ? Theme.dim : Theme.label)
-                            Text(stock.blurb).font(.caption).foregroundStyle(.secondary)
-                            HStack(spacing: 8) {
-                                Text("LOOK").font(Theme.mono(9, .bold)).foregroundStyle(Theme.dim)
-                                Slider(value: Binding(get: { prefs.strength(for: stock) },
-                                                      set: { prefs.stockStrength[stock.id] = $0 }), in: 0...1, step: 0.05)
-                                Text("\(Int(prefs.strength(for: stock) * 100))%").font(Theme.mono(10)).foregroundStyle(Theme.amber)
-                                    .frame(width: 34, alignment: .trailing)
-                            }
-                            .disabled(hidden)
-                        }
-                        Spacer()
-                        Button { prefs.toggleRandom(stock.id) } label: {
-                            Image(systemName: inPool ? "dice.fill" : "dice")
-                                .foregroundStyle(inPool ? Theme.amber : Theme.dim)
-                        }
-                        .disabled(hidden)
-                        Button { prefs.toggleHidden(stock.id) } label: {
-                            Image(systemName: hidden ? "eye.slash" : "eye")
-                                .foregroundStyle(hidden ? Theme.dim : Theme.label)
-                        }
-                    }
-                    .buttonStyle(.borderless)
-                    .padding(.vertical, 2)
-                }
-                .onMove { prefs.moveStocks(from: $0, to: $1) }
-            } footer: {
-                Text("Drag to reorder. The eye hides a stock from the strip. Dice marks the stocks Random may choose; with none marked, Random uses every visible stock. LOOK sets how strongly each stock is applied to new frames.")
-            }
-        }
-        .alert("Add stock from code", isPresented: $showPaste) {
-            TextField("LTN1-…", text: $pasteCode)
-            Button("Add") {
-                if let custom = StockCode.decode(pasteCode) {
-                    model.prefs.save(custom); codeStatus = "Added \(custom.name)."
-                } else {
-                    codeStatus = "That doesn't look like a Latent stock code."
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: { Text("Paste a code someone shared with you (the whole message is fine).") }
-        .navigationTitle("Stocks")
-        .toolbar { EditButton() }
-    }
-}
-
-/// Frames that left the roll because their photo was deleted in the Photos app. They stay here until restored or
-/// deleted by hand — never automatically.
-struct RemovedFramesView: View {
-    @Environment(AppModel.self) private var model
-    @State private var frames: [(item: RollItem, removed: Date?)] = []
-    @State private var confirmDeleteAll = false
-    @State private var thumbs: [String: UIImage] = [:]
-
-    var body: some View {
-        List {
-            if frames.isEmpty {
-                Text("Nothing here. When you delete a Latent photo in the Photos app, its frame and negative come here instead of being lost.")
-                    .font(.footnote).foregroundStyle(.secondary)
-            } else {
-                Section {
-                    Button("Restore all") { for f in frames { model.roll.restore(base: f.item.base) }; reload() }
-                    Button("Delete all permanently", role: .destructive) { confirmDeleteAll = true }
-                } footer: {
-                    Text("Restoring puts the frame and its negative back on the roll. It won't be in Photos again unless you save it.")
-                }
-                Section {
-                    ForEach(frames, id: \.item.base) { f in
-                        HStack(spacing: 12) {
-                            Group {
-                                if let t = thumbs[f.item.base] { Image(uiImage: t).resizable().scaledToFill() } else { Color.secondary.opacity(0.2) }
-                            }
-                            .frame(width: 54, height: 54).clipShape(RoundedRectangle(cornerRadius: 6))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(f.item.date.formatted(date: .abbreviated, time: .shortened))
-                                Text(f.removed.map { "Removed \($0.formatted(.relative(presentation: .named)))" } ?? "Removed")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button("Restore") { model.roll.restore(base: f.item.base); reload() }.buttonStyle(.borderless)
-                        }
-                        .swipeActions {
-                            Button("Delete", role: .destructive) { model.roll.deleteFromTrash(base: f.item.base); reload() }
-                        }
-                    }
-                }
-            }
-        }
-        .navigationTitle("Removed with Photos")
-        .onAppear(perform: reload)
-        .confirmationDialog("Delete \(frames.count) frames and their negatives for good?", isPresented: $confirmDeleteAll, titleVisibility: .visible) {
-            Button("Delete permanently", role: .destructive) {
-                for f in frames { model.roll.deleteFromTrash(base: f.item.base) }
-                reload()
-            }
-        } message: { Text("This can't be undone.") }
-    }
-
-    private func reload() {
-        frames = model.roll.trashedFrames()
-        for f in frames where thumbs[f.item.base] == nil {
-            thumbs[f.item.base] = RollStore.downsample(f.item.url, maxPixel: 160)
-        }
+    static func text(_ stamp: Double, now: Date = Date()) -> String {
+        guard stamp > 0 else { return "Not backed up yet" }
+        let then = Date(timeIntervalSince1970: stamp)
+        // "in 0 seconds" and clocks set back read oddly.
+        if now.timeIntervalSince(then) < 60 { return "Backed up just now" }
+        return "Backed up \(then.formatted(.relative(presentation: .named)))"
     }
 }

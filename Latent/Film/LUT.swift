@@ -50,6 +50,17 @@ enum LUT {
             c.x *= 1 + 0.12 * s.temperature
             c.z *= 1 - 0.12 * s.temperature
             c.y *= 1 - 0.06 * s.tint
+            if s.whiteShift != .zero {
+                let g = RGB(pow(2, s.whiteShift.x), 1, pow(2, s.whiteShift.y))
+                c *= g / luma(g)
+            }
+            if s.softHighlights > 0 || s.softShadows > 0 {
+                let y = luma(c)
+                if y > 1e-7 {
+                    let e = log2(y / 0.18), k = e > 0 ? s.softHighlights : s.softShadows
+                    c *= pow(2, -k * e * abs(e) / (abs(e) + 1))   // eases in from middle grey
+                }
+            }
             var lin = model.apply(c)
             // Colour in the deepest shadows is mostly sensor noise (purple in lamplight): fade it out toward black.
             let lab = ProfileModel.oklab(lin)
@@ -61,8 +72,10 @@ enum LUT {
                 let k = s.profileBlack
                 y = RGB(max(0, (y.x - k) / (1 - k)), max(0, (y.y - k) / (1 - k)), max(0, (y.z - k) / (1 - k)))
             }
+            y = s.controls.contrasted(y)
             let f = s.profileFade
             y = RGB(f.x + y.x * (1 - f.x), f.y + y.y * (1 - f.y), f.z + y.z * (1 - f.z))
+            y = s.controls.faded(y)
         } else if let w = s.mono {
             let l = (c * w).sum() / w.sum()
             let v = curve(l, s.contrast.x, s.balance.x, s.black.x, s.white.x, toe: s.toe)

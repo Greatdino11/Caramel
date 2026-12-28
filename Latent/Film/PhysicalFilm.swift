@@ -1,3 +1,4 @@
+import Accelerate
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import Foundation
@@ -31,11 +32,13 @@ struct PhysicalFilm {
         let warmSaturationLoss: Double?                   // colour lost under warm lamplight (its blue layer is starved)
         let underGrainGain: Double?                       // extra grain per stop of underexposure (thin negatives)
         let skyHold: Double?                              // backlit frames: how much of the subject's lift a bright sky is spared (0-1)
+        let starvedPlain: Double?                         // sunlit frames captured far too dark: share of the leaf and sky finish left out (0-1)
         let greyGreen: Double?                            // daylight: share of a green tinge taken out of near-greys (0-1)
         let skyPale: Double?                              // daylight: how much of a bright blue's extra strength fades as it lightens (0-1)
         let skyToneMost: Double?                          // the most cloud tone `skyTone` may add or take (share of white)
         let sunBoost: Double?                             // share of `highlightBoost` a sun glint gets in good daylight
         let plainHold: Double?                            // asked past real grain: how much of the first half step plain, mid-dark areas leave out (0-1)
+        let skyPlain: Double?                            // daylight: how much of plainHold plain, pale areas (open sky) take too (0-1)
         let grainMost: Double?                            // the most a thin negative can raise the grain to (× real grain)
         let grainColourMost: Double?                      // past this much grain (× real) its colour stops growing
         let rollVariation: [Double]?                      // per-frame lab drift, density: [amber-blue, green-magenta]
@@ -75,6 +78,10 @@ struct PhysicalFilm {
         let leafTurn: Double?                         // degrees that leaves (not dry grass) turn further toward blue-green
         let skinTurn: Double?                         // daylight: degrees that skin turns from pink toward gold
         let skinCalm: Double?                         // daylight: share of skin's colour above chroma 22 taken away
+        let hotSaturationLoss: Double?               // `warmSaturationLoss` under the warmest bulbs
+        let hotKeep: [Double]?                       // and how much of the difference lamp glow and red paint are spared (0-1 each)
+        let hotGold: Double?                         // degrees that what's calmed turns to gold, as in the scans
+        let shadeBlue: Double?                       // daylight: how far darker blues leave the sky's turn for the slate blue of film's shade
         let skyWeakTurn: Double?                      // daylight: degrees that weak blues turn further from violet toward cyan
         let pineTurn: Double?                         // daylight: degrees that yellow-greens (pines, lawns) turn toward green
         let twigBlue: Double?                         // daylight: share of a blue sky's colour taken off dark things against it
@@ -94,6 +101,10 @@ struct PhysicalFilm {
         let grainUneven: [Double]?             // [how much the grain's strength wanders from place to place, over how many microns]
         let grainColour: [[Double]]?           // [L* of the print, colour in the texture grain there]: 1 as cut from the scans
         let grainColourLight: [Double]?        // `grainColour` times this under a lamp, and in daylight
+        let lampSpeckle: [[Double]]?           // under a lamp: [L* of the print, strength of the colour speckle laid on it there]
+        let lampGreyEven: Double?              // under a lamp: share of the grey grain's own colour change taken out (0-1)
+        let lampGreenHold: Double?             // under a lamp: share of the green tinge that strong grain gives an area taken back out (0-1)
+        let lampSpeckleRows: [[Double]]?       // its colour: what each channel of the texture gives the print's red, green and blue
         let grainTone: [[Double]]?             // [L* of the print, grain strength there] (texture grain only)
         let labAmount: Double
         let scanGamma: [Double]
@@ -121,8 +132,23 @@ struct PhysicalFilm {
         /// Strength of the grain's colour there: its own share on top of the grain's strength.
         func grainColourStrength(luminance y: Double) -> Double { grainStrength(luminance: y) * Self.byTone(grainColour, y) }
 
+        /// `byTone` for many readings at once: the same sums on a flat table.
+        struct Tones {
+            private let at: [Double], value: [Double]
+            init(_ table: [[Double]]?) { at = table?.map { $0[0] } ?? []; value = table?.map { $0[1] } ?? [] }
+            func value(_ y: Double) -> Double {
+                guard !at.isEmpty else { return 1 }
+                let y = min(1, max(0, y)), l = 116 * (y > 0.008856 ? cbrt(y) : 7.787 * y + 16.0 / 116) - 16
+                if l <= at[0] { return value[0] }
+                for i in 1..<at.count where l <= at[i] {
+                    return value[i - 1] + (value[i] - value[i - 1]) * (l - at[i - 1]) / (at[i] - at[i - 1])
+                }
+                return value[at.count - 1]
+            }
+        }
+
         /// A [[L*, value]] table read at a luminance (0–1); 1 without a table.
-        private static func byTone(_ table: [[Double]]?, _ y: Double) -> Double {
+        static func byTone(_ table: [[Double]]?, _ y: Double) -> Double {
             guard let t = table, let first = t.first, let last = t.last else { return 1 }
             let y = min(1, max(0, y)), l = 116 * (y > 0.008856 ? cbrt(y) : 7.787 * y + 16.0 / 116) - 16
             if l <= first[0] { return first[1] }
@@ -171,7 +197,8 @@ struct PhysicalFilm {
     func develop(_ scene: CIImage, micronsPerPixel um: Double, grain: Double, seed: UInt64, context: CIContext,
                  style: String = "frontier", labCorrection: Bool = true, autoLevel: Bool = true,
                  chromaNoisePixels: Double = 0, clipLuminance: Double? = nil, underexposure: Double = 0,
-                 daylight: Double = 1, lightCast: [Double]? = nil, stopAfter: Int? = nil) -> CIImage {
+                 daylight: Double = 1, sunlight: Double = 0, lightCast: [Double]? = nil, halation: Double = 1,
+                 overexposed dial: Double = 0, metering: Double = 360, stopAfter: Int? = nil) -> CIImage {
         // A thin (underexposed) negative is scanned with more gain, so its grain shows more: real Gold 200 night scans
         // hold 2-3× the shadow grain of a full exposure. Grows by `underGrainGain` per stop under, up to two.
         // Stops at `grainMost`: on top of a high grain setting it doubled that too, to 8× real grain.
@@ -250,7 +277,7 @@ struct PhysicalFilm {
                          scale: Array(repeating: 1 / (1 + g * surfaces), count: 3), bias: [0, 0, 0])
         }
         // Halation: light through the emulsion reflects off the film base and comes back into the red layer first.
-        let h = c.halation
+        let h = halation == 1 ? c.halation : c.halation.map { $0 * max(0, halation) }
         if h.contains(where: { $0 > 0 }) {
             let red = colorMatrix(light, rows: [[1, 0, 0], [1, 0, 0], [1, 0, 0]])
             let spread = blur(red, sigma: c.halationReachMicrons / um, extent: extent)
@@ -283,6 +310,8 @@ struct PhysicalFilm {
                             .applyingFilter("CIGammaAdjust", parameters: ["inputPower": 0.25]), lutA, c.lutDimension),
                    scale: [lhR, lhR, lhR], bias: [lh0, lh0, lh0])
         }
+        // A frame the photographer made brighter on purpose: the lab judges it as if they hadn't, or it would even that out.
+        if dial > 0 { unrolled = (unrolled ?? img).applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: -dial]) }
         var logH = exposed(img)
         // Light spreads sideways inside each layer, the red (deepest) layer most.
         logH = perChannelBlur(logH, sigmas: c.layerMicrons.map { $0 / um }, extent: extent)
@@ -302,6 +331,11 @@ struct PhysicalFilm {
             return add(edges, onto: add(inter, onto: logH)).cropped(to: extent)
         }
         logH = developed(logH)
+        // Measured twice and printed twice below: worked out once. (Not for a 48 MP frame, whose copies are 390 MB each.)
+        // Each pixel's rounding lands elsewhere than before, by about 1 level of 255 under the grain; measured against a print in full
+        // precision, both are equally close (1.32).
+        let roomy = extent.width * extent.height < 26_000_000
+        if roomy, stopAfter == nil { logH = settled(logH, context: context) }
         let metered = unrolled.map { developed(exposed($0)) }
         if stopAfter == 2 { return logH }
 
@@ -319,6 +353,7 @@ struct PhysicalFilm {
         // size follows Selwyn's law from its value at the scan's pixel size.
         var scannedGrain: (((grey: CIImage, colour: CIImage)?) -> CIImage)?
         var paperGrain: ((CIImage) -> CIImage)?
+        var lampSpeckle: ((CIImage, Double) -> CIImage)?
         if grain > 0.001 {
             let sigma = c.grainCloudMicrons / um
             let pad = CGFloat(max(sigma, 1) * 4)
@@ -387,6 +422,13 @@ struct PhysicalFilm {
                         return add(matrix(w, scale: [-8 * a, -8 * a, -8 * a], bias: [0, 0, 0]), onto: matrix(product, scale: [16 * a, 16 * a, 16 * a], bias: [0, 0, 0]))
                     }
                 }
+                if let rows = c.lampSpeckleRows, c.lampSpeckle != nil {
+                    let specks = part(rows)
+                    lampSpeckle = { w, strength in
+                        let product = specks.applyingFilter("CIMultiplyBlendMode", parameters: [kCIInputBackgroundImageKey: w]), a = strength * sd
+                        return add(matrix(w, scale: [-8 * a, -8 * a, -8 * a], bias: [0, 0, 0]), onto: matrix(product, scale: [16 * a, 16 * a, 16 * a], bias: [0, 0, 0]))
+                    }
+                }
                 scannedGrain = { weights in
                     guard let weights else { return grainImage(lifted, nil) }
                     return add(grainImage(colour, weights.colour, peak: c.grainColourPeak), onto: grainImage(grey, weights.grey, peak: c.grainTonePeak))
@@ -445,11 +487,17 @@ struct PhysicalFilm {
         // Under a warm lamp the blue layer is starved even at a normal exposure, the same thinness in one layer, and
         // well-exposed lamp frames came out at chroma ~52 against ≤ 41 in real scans. The larger of the two losses,
         // so a dim lamp-lit frame isn't muddied twice.
-        let thinSaturation = 1 - max((c.underSaturationLoss ?? 0) * min(2, max(0, underexposure)),
-                                     (c.warmSaturationLoss ?? 0) * (1 - min(1, max(0, daylight))))
+        let lampShare = 1 - min(1, max(0, daylight)), warmLoss = c.warmSaturationLoss ?? 0, underLoss = (c.underSaturationLoss ?? 0) * min(2, max(0, underexposure))
+        let thinSaturation = 1 - max(underLoss, warmLoss * lampShare)
+        // The warmest bulbs lose more: from blue/red 0.3 up lamp photos hold the colour of lamp-lit scans (chroma 37 at L* 35-50), but under
+        // 0.2 they ran to 49, and walls, wood and skin all turned one orange. Losing it here keeps gold gold; taken off in Lab it went pink.
+        let hot = lightCast.map { $0.count == 3 && $0[0] > 0.1 ? 1 - Tint.ramp($0[2] / $0[0], 0.14, 0.34) : 0 } ?? 0
+        let hotLoss = max(underLoss, (warmLoss + ((c.hotSaturationLoss ?? warmLoss) - warmLoss) * hot) * lampShare)
+        let hotCube = 1 - hotLoss < thinSaturation - 0.001 ? Self.hotCube(from: thinSaturation, to: 1 - hotLoss, keep: c.hotKeep ?? [0, 0], gold: (c.hotGold ?? 0) * hot * lampShare) : nil
         let thin = { (img: CIImage) -> CIImage in
+            if let hotCube { return clamp01(cube(clamp01(img).applyingFilter("CILinearToSRGBToneCurve"), hotCube, 33).applyingFilter("CISRGBToneCurveToLinear")) }
             // in gamma-encoded values: desaturating linear light pulls orange toward salmon-pink
-            thinSaturation >= 0.999 ? img
+            return thinSaturation >= 0.999 ? img
                 : clamp01(img.applyingFilter("CILinearToSRGBToneCurve")
                     .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: thinSaturation, kCIInputBrightnessKey: 0, kCIInputContrastKey: 1])
                     .applyingFilter("CISRGBToneCurveToLinear"))
@@ -463,36 +511,89 @@ struct PhysicalFilm {
             // A lamp starves the blue layer, whose grain then shows; daylight scans hold about half the speckle lamp scans do.
             let light = c.grainColourLight ?? [1, 1], d = min(1, max(0, daylight)), share = (light[0] + (light[1] - light[0]) * d) * c.grainColourKept(grain)
             var grey = cube(tone, toneCube(33) { c.grainStrength(luminance: $0) / c.grainTonePeak }, 33)
-            var colour = cube(tone, toneCube(33) { share * c.grainColourStrength(luminance: $0) / c.grainColourPeak }, 33)
+            let onNegative = share * (lampSpeckle == nil ? 1 : d)                            // the lamp's part is laid on the print instead
+            var colour = cube(tone, toneCube(33) { onNegative * c.grainColourStrength(luminance: $0) / c.grainColourPeak }, 33)
             if plainKept < 0.999 {
-                let kept = plainWeight(tone, um: um, kept: plainKept, extent: extent)
+                let kept = plainWeight(tone, um: um, kept: plainKept, pale: (c.skyPlain ?? 0) * d, extent: extent)
                 grey = grey.applyingFilter("CIMultiplyBlendMode", parameters: [kCIInputBackgroundImageKey: kept])
                 colour = colour.applyingFilter("CIMultiplyBlendMode", parameters: [kCIInputBackgroundImageKey: kept])
             }
             return add(scannedGrain((grey, colour)), onto: read).cropped(to: extent)
         }
+        // Under a lamp the grain's colour skips the print. Added before it, the lamp's colour steps turned yellow-green specks brown and warm
+        // shadows, which hold almost no blue, lost the blue ones, so the speckle ran from orange to teal (a* and b* rising together, +0.2 to
+        // +0.4 in the darker half). In 57 lamp-lit scans it runs from green-yellow to magenta-blue (-0.2 to -0.3), as it does here in daylight.
+        func speckled(_ out: CIImage, _ clean: CIImage) -> CIImage {
+            let lamp = 1 - min(1, max(0, daylight)), peak = c.lampSpeckle?.map { $0[1] }.max() ?? 0
+            guard let lampSpeckle, lamp > 0.01, peak > 0 else { return out }
+            let tone = clamp01(clean).applyingFilter("CILinearToSRGBToneCurve")
+            var weight = cube(tone, toneCube(33) { Constants.byTone(c.lampSpeckle, $0) / peak }, 33)
+            if plainKept < 0.999 {
+                weight = weight.applyingFilter("CIMultiplyBlendMode", parameters: [kCIInputBackgroundImageKey: plainWeight(tone, um: um, kept: plainKept, extent: extent)])
+            }
+            let specks = lampSpeckle(weight, peak * lamp * c.grainColourKept(grain))
+            var base = clamp01(out).applyingFilter("CILinearToSRGBToneCurve")
+            if let even = c.lampGreyEven, even > 0 {
+                // and its light: a brighter speck in a warm shadow printed more orange too, more than in the scans
+                let k = even * lamp, y = [0.2126, 0.7152, 0.0722], change = add(matrix(tone, scale: [-1, -1, -1], bias: [0, 0, 0], opaque: true), onto: base)
+                let own = (0..<3).map { i in (0..<3).map { (i == $0 ? 1 - k : 0) + k * y[$0] } }
+                base = add(colorMatrix(change, rows: own), onto: tone)
+            }
+            let speckled = clamp01(add(specks, onto: base)).applyingFilter("CISRGBToneCurveToLinear").cropped(to: extent)
+            // A warm shadow has next to no blue, so blue specks could only add to it: at high grain it drifted 4 b* toward purple. Each area is
+            // scaled back to the colour it had, channel by channel; scaled, not shifted, so nothing falls below zero again.
+            func area(_ img: CIImage, _ scale: Double) -> CIImage {
+                blur(matrix(img, scale: [scale, scale, scale], bias: [2e-4 * scale, 2e-4 * scale, 2e-4 * scale]), sigma: 130 / um, extent: extent)
+            }
+            func ratio(_ a: CIImage, _ b: CIImage) -> CIImage { b.applyingFilter("CIDivideBlendMode", parameters: [kCIInputBackgroundImageKey: a]) }  // a / b, up to 1
+            var half = ratio(area(clamp01(out), 0.5), area(speckled, 1))
+            if let hold = c.lampGreenHold, hold > 0 {
+                // Strong grain also leaves a lit wall greener than the photo is without it (a* -2.3 at the highest setting): the area's green
+                // against its red goes back toward the grain-free print's. Halved before each division, which stops at 1.
+                func greenToRed(_ img: CIImage) -> CIImage {
+                    let a = area(clamp01(img), 1)
+                    return ratio(colorMatrix(a, rows: Array(repeating: [0, 0.5, 0], count: 3)), colorMatrix(a, rows: Array(repeating: [1, 0, 0], count: 3)))
+                }
+                let change = ratio(matrix(greenToRed(clean), scale: [0.5, 0.5, 0.5], bias: [0, 0, 0], opaque: true), greenToRed(out))
+                half = half.applyingFilter("CIMultiplyCompositing", parameters: [
+                    kCIInputBackgroundImageKey: matrix(change, scale: [0, 2 * hold, 0], bias: [1, 1 - hold, 1], opaque: true)])
+            }
+            return clamp01(matrix(speckled.applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: half]),
+                                  scale: [2, 2, 2], bias: [0, 0, 0], opaque: true)).cropped(to: extent)
+        }
         // Paper white holds the print flat, which wipes out the grain added before it: scans keep a trace of it in a white sky
         // or a lit wall. Fades in over L* 92-97, where the print stops carrying its own.
         func whites(_ out: CIImage, _ clean: CIImage) -> CIImage {
             guard let paperGrain else { return out }
-            let weight = cube(clamp01(clean).applyingFilter("CILinearToSRGBToneCurve"), toneCube(33) { min(1, max(0, ($0 - 0.807) / 0.105)) }, 33)
+            let tone = clamp01(clean).applyingFilter("CILinearToSRGBToneCurve"), pale = (c.skyPlain ?? 0) * min(1, max(0, daylight))
+            var weight = cube(tone, toneCube(33) { min(1, max(0, ($0 - 0.807) / 0.105)) }, 33)
+            if plainKept < 0.999, pale > 0 {
+                weight = weight.applyingFilter("CIMultiplyBlendMode", parameters: [
+                    kCIInputBackgroundImageKey: plainWeight(tone, um: um, kept: plainKept, pale: pale, extent: extent)])
+            }
             return clamp01(add(paperGrain(weight), onto: out))
         }
         // Auto level: the scanner puts the frame's brightest areas near white and its darkest near black.
         let meterRead = metered.map { matrix(scannedDensity($0), scale: [dR, dR, dR], bias: (0..<3).map { d0 - f[$0] }) } ?? read
-        guard autoLevel, let levels = levels(toEncoded(meterRead, 1).cropped(to: extent), curve: curve, style: style, base: f.map { -$0 },
+        guard autoLevel, let levels = levels(toEncoded(meterRead, 1).cropped(to: extent), size: metering, curve: curve, style: style, base: f.map { -$0 },
                                                   grainSD: grain > 0.001 ? c.grainRMS * grain * c.scanPixelMicrons / um * scanGain(um)
                                                       * (grainTexture != nil ? c.grainTextureGain ?? 1 : 1) : 0,
                                                   underexposure: underexposure, daylight: daylight, context: context) else {
             let plain = { (img: CIImage) in cube(toEncoded(img, 1), curve, c.curveDimension) }
-            return thin(plain(grainy(read, plain))).cropped(to: extent)
+            return thin(speckled(plain(grainy(read, plain)), plain(read))).cropped(to: extent)
         }
         let day = min(1, max(0, daylight))
+        // A sunlit frame the phone metered on the sun itself: even its brightest tenth, the sky, scans near a mid grey, and the strong lift
+        // that makes it printable raises the thin negative's faint yellow too. The finish meant for leaves then took a grey sunset sky for
+        // foliage and printed it olive, and the sky's share of the lift drew a brown arch round the sun. Such a frame prints without them.
+        // Both signs are needed: backlit frames with a white sky (L* 83-92) are lifted as much, and dull scenes scan as dark but need little
+        // lift (under 3). 2 of 228 photos have both.
+        let starved = (c.starvedPlain ?? 0) * min(1, max(0, sunlight)) * (1 - Tint.ramp(levels.bright, 60, 70)) * Tint.ramp(levels.lift, 3.2, 4.4)
         let sunContrast = c.midContrast ?? 0, contrast = sunContrast + ((c.lampContrast ?? sunContrast) - sunContrast) * (1 - day)
         let sunShadows = c.shadowWarmth ?? 1, shadowWarmth = sunShadows + ((c.lampShadowWarmth ?? sunShadows) - sunShadows) * (1 - day)
         let lamp = 1 - day
         var tint = Tint()
-        tint.vibrance = day * (c.vibrance ?? 0)
+        tint.vibrance = day * (c.vibrance ?? 0) * (1 - starved)
         tint.highlightWarmth = day * (c.highlightWarmth ?? 0)
         // A dense negative (the phone gave the scene more light than a film camera's meter would) sits above the film's warm toe: its
         // greys print L* 5-60 at b* -5, where the same scene exposed normally gives +3. A lab evens that out.
@@ -509,13 +610,15 @@ struct PhysicalFilm {
         tint.umber = lamp * (c.lampUmber ?? 0)
         tint.gold = lamp * (c.lampGold ?? 0) + day * (c.dayGold ?? 0)
         tint.redDensity = c.redDensity ?? 0
-        tint.greenTurn = c.greenTurn ?? 0
-        tint.pineTurn = day * (c.pineTurn ?? 0)
+        tint.greenTurn = (c.greenTurn ?? 0) * (1 - starved)
+        tint.pineTurn = day * (c.pineTurn ?? 0) * (1 - starved)
         tint.greyGreen = day * (c.greyGreen ?? 0)
         tint.skyPale = day * (c.skyPale ?? 0)
         tint.skyWeakTurn = day * (c.skyWeakTurn ?? 0)
+        tint.shadeBlue = day * (c.shadeBlue ?? 0)
+        tint.blueLight = lightCast.map { $0.count == 3 && $0[0] > 0.1 ? Tint.ramp($0[2] / $0[0], 1.25, 1.42) : 0 } ?? 0
         tint.greenCalm = c.greenCalm ?? 0
-        tint.leafTurn = c.leafTurn ?? 0
+        tint.leafTurn = (c.leafTurn ?? 0) * (1 - starved)
         tint.skinTurn = day * (c.skinTurn ?? 0)
         tint.skinCalm = day * (c.skinCalm ?? 0)
         // Bright areas: a print whose brightest parts stop at a dull grey is brought up toward the scans' level (L* 98th
@@ -534,11 +637,12 @@ struct PhysicalFilm {
         // went pale beside their white. A lab scanner evens out such a frame by area, from a blurred copy (Frontier's Hypertone), so
         // where the surroundings are bright only part of the lift is used.
         var held: (cube: Data, mask: CIImage)?
-        if let k = c.skyHold, k > 0, lift != nil, levels.lift > 1.2 {
-            let part = pow(levels.lift, 1 - k)
+        let hold = (c.skyHold ?? 0) * (1 - starved)
+        if hold > 0.001, lift != nil, levels.lift > 1.2 {
+            let part = pow(levels.lift, 1 - hold)
             let tones = scanned(read).applyingFilter("CILinearToSRGBToneCurve")
             let bright = cube(tones, toneCube(33) { min(1, max(0, ($0 - 0.12) / 0.16)) }, 33)        // L* 41-60 before the lift
-            let mask = clamp01(matrix(blur(bright, sigma: 700 / um, extent: extent), scale: [1.8, 1.8, 1.8], bias: [-0.6, -0.6, -0.6], opaque: true))
+            let mask = clamp01(matrix(Soft(self, bright, extent, context).blurred(700 / um), scale: [1.8, 1.8, 1.8], bias: [-0.6, -0.6, -0.6], opaque: true))
             held = (Self.liftCube(part, toe: levels.toe, contrast: contrast, pivot: levels.middle, shadowWarmth: shadowWarmth,
                                   top: levels.top, raise: raise, white: white, tint: tint), mask)
         }
@@ -552,33 +656,42 @@ struct PhysicalFilm {
             }
             return out.applyingFilter("CISRGBToneCurveToLinear")
         }
-        let clean = print(read)
-        var out = print(grainy(read, print))
+        // The finishes below read the clean print and the print so far several times each, some through blurs as wide as a quarter of the
+        // frame. Core Image prints in tiles, and for every tile it worked out everything such a blur reaches again: a daylight photo's
+        // print took 5 to 8 s instead of 0.3. So both are finished first, and the finishes read them from memory.
+        let clean = roomy ? settled(print(read), context: context) : print(read)
+        var out = speckled(print(grainy(read, print)), clean)
+        if roomy { out = settled(out, context: context) }
+        // Shared by the sky's finishes: how light the clean print is, and how much fine detail there is around each point.
+        lazy var tones = clamp01(clean).applyingFilter("CILinearToSRGBToneCurve")
+        lazy var cleanLight = cube(tones, toneCube(33) { $0 }, 33)
+        lazy var detailNear = Soft(self, blur(cleanLight, sigma: 60 / um, extent: extent).applyingFilter("CIDifferenceBlendMode", parameters: [
+            kCIInputBackgroundImageKey: cleanLight]), extent, context).blurred(200 / um)
         // Twigs and roof edges against a white sky: the phone clipped the sky to plain white, but where a twig covers part of a pixel
         // the sky's own blue shows, and prints as a blue outline. In 223 daylight scans 1-3% of the pale tones beside a white sky are
         // bluer than it (15-20% here); the rest are warmer. Weak blues lose their tint there; a real blue sky is far stronger in colour.
         if let k = c.skyFringe, k * day > 0.01 {
-            let tones = clamp01(clean).applyingFilter("CILinearToSRGBToneCurve")
             let sky = cube(tones, toneCube(33) { min(1, max(0, ($0 - 0.72) / 0.08)) }, 33)
             // and only where there is fine detail, so pale blue in the open sky stays
-            let light = cube(tones, toneCube(33) { $0 }, 33)
-            let detail = blur(light, sigma: 60 / um, extent: extent).applyingFilter("CIDifferenceBlendMode", parameters: [kCIInputBackgroundImageKey: light])
-            let edge = clamp01(matrix(blur(detail, sigma: 200 / um, extent: extent), scale: [30, 30, 30], bias: [-0.5, -0.5, -0.5]))
+            let edge = clamp01(matrix(detailNear, scale: [30, 30, 30], bias: [-0.5, -0.5, -0.5]))
             // and only where the open sky around is white, not blue
             let open = clamp01(matrix(edge, scale: [-2, -2, -2], bias: [1, 1, 1]))
             let blue = cube(tones, Self.blueSkyCube(33), 33).applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: open])
             let white = add(matrix(blue, scale: [-2, -2, -2], bias: [0, 0, 0]), onto: sky).cropped(to: extent)
-            let near = clamp01(matrix(blur(white, sigma: (c.fringeReach ?? 1200) / um, extent: extent), scale: [9, 9, 9], bias: [-0.6, -0.6, -0.6]))
+            // the white sky and the open sky travel as the red and green of one picture
+            let plain = sky.applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: open])
+            let skies = Soft(self, add(colorMatrix(white, rows: [[1, 0, 0], [0, 0, 0], [0, 0, 0]]), onto: colorMatrix(plain, rows: [[0, 0, 0], [1, 0, 0], [0, 0, 0]])),
+                             extent, context)
+            let near = clamp01(matrix(colorMatrix(skies.blurred((c.fringeReach ?? 1200) / um), rows: Array(repeating: [1, 0, 0], count: 3)), scale: [9, 9, 9], bias: [-0.6, -0.6, -0.6]))
                 .applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: edge])
             // Blues go to the colour of the open sky nearby, not to one fixed cream (that ringed branches with cream against a bluish
             // sky): the sky's tint is taken out, the outline calmed, and the tint put back, so anything that isn't an outline is unchanged.
             var bare = out, tint: CIImage?
             if let match = c.skyMatch, match > 0.01 {
-                let plain = sky.applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: open])
                 let lit = clamp01(clean).applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: plain])
-                let mean = clamp01(blur(lit, sigma: 1200 / um, extent: extent)
-                    .applyingFilter("CIDivideBlendMode", parameters: [kCIInputBackgroundImageKey: blur(lit, sigma: 1200 / um, extent: extent),
-                                                                      kCIInputImageKey: blur(plain, sigma: 1200 / um, extent: extent)]))
+                let litNear = Soft(self, lit, extent, context).blurred(1200 / um)
+                let mean = clamp01(litNear.applyingFilter("CIDivideBlendMode", parameters: [
+                    kCIInputBackgroundImageKey: litNear, kCIInputImageKey: colorMatrix(skies.blurred(1200 / um), rows: Array(repeating: [0, 1, 0], count: 3))]))
                     .applyingFilter("CILinearToSRGBToneCurve")
                 tint = cube(mean, Self.skyTintCube(match), 33)
                 bare = matrix(out.applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: cube(mean, Self.skyTintCube(match, inverse: true), 33)]),
@@ -594,14 +707,13 @@ struct PhysicalFilm {
         // Against a blue sky: a branch a little darker than the sky keeps a tenth to a third of the sky's blue in the scans, a quarter to
         // two thirds here. Only things darker than the blue right beside them, so the sky itself is never touched.
         if let share = c.twigBlue, share * day > 0.01 {
-            let tones = clamp01(clean).applyingFilter("CILinearToSRGBToneCurve")
-            let light = cube(tones, toneCube(33) { $0 }, 33), sky = cube(tones, Self.skyBesideCube(), 33)
-            let top = light.applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: sky]).cropped(to: extent)
+            let sky = cube(tones, Self.skyBesideCube(), 33)
+            let top = cleanLight.applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: sky]).cropped(to: extent)
                 .clampedToExtent().applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: max(1, 120 / um)]).cropped(to: extent)
-            let darker = clamp01(add(matrix(light, scale: [-1, -1, -1], bias: [0, 0, 0], opaque: true), onto: top))
+            let darker = clamp01(add(matrix(cleanLight, scale: [-1, -1, -1], bias: [0, 0, 0], opaque: true), onto: top))
             let mask = clamp01(matrix(blur(darker, sigma: 6 / um, extent: extent), scale: [12, 12, 12], bias: [-0.5, -0.5, -0.5], opaque: true))
             // and only fine detail: the soft edge of a cloud is pale blue as well, and the deeper sky beside it got a grey rim
-            let fine = blur(light, sigma: 16 / um, extent: extent).applyingFilter("CIDifferenceBlendMode", parameters: [kCIInputBackgroundImageKey: light])
+            let fine = blur(cleanLight, sigma: 16 / um, extent: extent).applyingFilter("CIDifferenceBlendMode", parameters: [kCIInputBackgroundImageKey: cleanLight])
             let twigs = clamp01(matrix(blur(fine, sigma: 100 / um, extent: extent), scale: [60, 60, 60], bias: [-0.6, -0.6, -0.6], opaque: true))
                 .applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: mask]).cropped(to: extent)
             let less = cube(clamp01(out).applyingFilter("CILinearToSRGBToneCurve"), Self.twigBlueCube(share * day), 33).applyingFilter("CISRGBToneCurveToLinear")
@@ -610,18 +722,15 @@ struct PhysicalFilm {
         // Clouds in a pale sky: the print curve flattens them (local spread L* 0.6, against 0.9 in 111 scans of white skies). Their
         // light and dark is brought back, compared only with other pale areas, so a dark tree leaves no glow around it.
         if let k = c.skyTone, k * day > 0.01 {
-            let tones = clamp01(clean).applyingFilter("CILinearToSRGBToneCurve")
-            let light = cube(tones, toneCube(33) { $0 }, 33)
             // open sky only: fine twigs against it are pale too, and taken for cloud they sank into a grey fog
-            let detail = blur(light, sigma: 60 / um, extent: extent).applyingFilter("CIDifferenceBlendMode", parameters: [kCIInputBackgroundImageKey: light])
-            let open = clamp01(matrix(blur(detail, sigma: 200 / um, extent: extent), scale: [-60, -60, -60], bias: [1.6, 1.6, 1.6]))
+            let open = clamp01(matrix(detailNear, scale: [-60, -60, -60], bias: [1.6, 1.6, 1.6]))
             let pale = cube(tones, toneCube(33) { min(1, max(0, ($0 - 0.5) / 0.15)) }, 33)
                 .applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: open]).cropped(to: extent)
-            let held = light.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: CIImage(color: .clear).cropped(to: extent), kCIInputMaskImageKey: pale])
-            let near = matrix(blur(held, sigma: 200 / um, extent: extent), scale: [k * day, k * day, k * day], bias: [0, 0, 0], opaque: true)
-            let wide = matrix(blur(held, sigma: 1500 / um, extent: extent), scale: [-k * day, -k * day, -k * day], bias: [0, 0, 0], opaque: true)
+            let held = Soft(self, cleanLight.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: CIImage(color: .clear).cropped(to: extent), kCIInputMaskImageKey: pale]), extent, context)
+            let near = matrix(held.blurred(200 / um), scale: [k * day, k * day, k * day], bias: [0, 0, 0], opaque: true)
+            let broad = matrix(held.blurred(1500 / um), scale: [-k * day, -k * day, -k * day], bias: [0, 0, 0], opaque: true)
             // Broken cloud against blue has all the contrast it needs: added to in full, its whites burnt out and its edges went hard.
-            var change = add(near, onto: wide)
+            var change = add(near, onto: broad)
             if let most = c.skyToneMost {
                 change = matrix(matrix(change, scale: [1, 1, 1], bias: [0.5, 0.5, 0.5]).applyingFilter("CIColorClamp", parameters: [
                     "inputMinComponents": CIVector(x: 0.5 - most, y: 0.5 - most, z: 0.5 - most, w: 0),
@@ -871,8 +980,10 @@ struct PhysicalFilm {
         return add(matrix(w, scale: [-16, -16, -16], bias: [0, 0, 0]), onto: matrix(product, scale: [32, 32, 32], bias: [0, 0, 0])).cropped(to: extent)
     }
 
-    /// `kept` in the plain, mid-dark areas of a grain-free print (encoded), 1 where there is texture, in the lights and in deep shadow.
-    func plainWeight(_ tone: CIImage, um: Double, kept: Double, extent: CGRect) -> CIImage {
+    /// `kept` in the plain, mid-dark areas of a grain-free print (encoded), 1 where there is texture and in deep shadow. In the lights 1 too,
+    /// or as far toward `kept` as `pale` says (0-1): open sky at 1.5 held 1.6 times the grain of 35mm
+    /// scans (L* sd 1.02 against 0.65 at L* 75-85).
+    func plainWeight(_ tone: CIImage, um: Double, kept: Double, pale: Double = 0, extent: CGRect) -> CIImage {
         let y = colorMatrix(tone, rows: Array(repeating: [0.2126, 0.7152, 0.0722], count: 3))
         let fine = blur(y, sigma: 6 / um, extent: extent)               // under the camera's own noise
         let texture = fine.applyingFilter("CIDifferenceBlendMode", parameters: [kCIInputBackgroundImageKey: blur(y, sigma: 60 / um, extent: extent)])
@@ -880,7 +991,7 @@ struct PhysicalFilm {
         let plain = clamp01(matrix(blur(texture, sigma: 250 / um, extent: extent), scale: [-125, -125, -125], bias: [1.625, 1.625, 1.625], opaque: true))
         let middle = cube(tone, toneCube(33) { y in                      // L* 18-28 up to 58-68
             let l = 116 * (y > 0.008856 ? cbrt(y) : 7.787 * y + 16.0 / 116) - 16
-            return min(1, max(0, (l - 18) / 10)) * min(1, max(0, (68 - l) / 10))
+            return min(1, max(0, (l - 18) / 10)) * max(pale, min(1, max(0, (68 - l) / 10)))
         }, 33)
         let mask = plain.applyingFilter("CIMultiplyBlendMode", parameters: [kCIInputBackgroundImageKey: middle])
         let k = kept - 1
@@ -932,27 +1043,27 @@ struct PhysicalFilm {
         return v.withUnsafeBufferPointer { Data(buffer: $0) }
     }
 
-    /// The scanner's auto level, from a small copy of the encoded scanner reading (one GPU readback; the scan
+    /// The scanner's auto level, from a small copy (`size` pixels long) of the encoded scanner reading (one GPU readback; the scan
     /// table is then applied on the CPU). White: the brightest 1% goes to ~97%, solved through the highlight
     /// shoulder, brightening up to 4×, never darkening. The white gain is a shift in density ahead of the scan table,
     /// which also moves each channel's film-base black by a different amount (a purple cast in black areas), so each
     /// channel's base is put back where it sits at gain 1, as a scanner sets black from the film base. Black: then
     /// the darkest 0.5% goes to near black (never lifting). Returns the gain and the per-channel matrix to apply.
-    private func levels(_ encoded: CIImage, curve: Data, style: String, base baseDensity: [Double], grainSD: Double,
+    private func levels(_ encoded: CIImage, size: Double, curve: Data, style: String, base baseDensity: [Double], grainSD: Double,
                         underexposure: Double, daylight: Double, context: CIContext)
-        -> (gain: Double, scale: [Double], bias: [Double], lift: Double, toe: Double, middle: Double, top: Double)? {
+        -> (gain: Double, scale: [Double], bias: [Double], lift: Double, toe: Double, middle: Double, top: Double, bright: Double)? {
         let e = encoded.extent
-        let k = min(1, 360 / max(e.width, e.height))
+        let k = min(1, size / max(e.width, e.height))
         let small = averaged(encoded, scale: k)
         let r = small.extent.integral, w = Int(r.width), h = Int(r.height)
         guard w > 4, h > 4 else { return nil }
         guard let px = Self.readBack(small, r, context: context) else { return nil }
-        var samples: [[Double]] = []
+        var samples: [SIMD3<Double>] = []
         samples.reserveCapacity(w * h)
         var central: [Int] = []                                    // the samples in the middle of the frame (60% each way)
         for i in 0..<(w * h) {
-            let v = [Double(px[i * 4]), Double(px[i * 4 + 1]), Double(px[i * 4 + 2])]
-            if v.allSatisfy(\.isFinite) {
+            let v = SIMD3(Double(px[i * 4]), Double(px[i * 4 + 1]), Double(px[i * 4 + 2]))
+            if v.x.isFinite, v.y.isFinite, v.z.isFinite {
                 if abs(Double(i % w) / Double(w) - 0.5) < 0.3, abs(Double(i / w) / Double(h) - 0.5) < 0.3 { central.append(samples.count) }
                 samples.append(v)
             }
@@ -961,33 +1072,54 @@ struct PhysicalFilm {
         let contrast = c.styles[style]?.contrast ?? 1.15
         let W = c.styles[style]?.white ?? 4
         let dR = c.scanDensity[1] - c.scanDensity[0]
-        let table = curve.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
-        func shift(_ gain: Double) -> [Double] { (0..<3).map { log10(gain) * c.scanGamma[$0] / contrast / dR } }
-        func scanned(_ x: [Double], _ gain: Double) -> [Double] {
-            let sh = shift(gain)
-            return sampleCube(table, c.curveDimension, (0..<3).map { min(1, max(0, x[$0] + sh[$0])) })
+        let table = curve.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }, dimension = c.curveDimension
+        func shift(_ gain: Double) -> SIMD3<Double> {
+            SIMD3(log10(gain) * c.scanGamma[0] / contrast / dR, log10(gain) * c.scanGamma[1] / contrast / dR, log10(gain) * c.scanGamma[2] / contrast / dR)
+        }
+        // Up to twenty passes over 86,000 samples: plain numbers on every core (it was 1.5 s in arrays on one, on every photo).
+        let zero = SIMD3<Double>(), one = SIMD3<Double>(repeating: 1)
+        func scanned(_ x: SIMD3<Double>, _ sh: SIMD3<Double>, _ table: UnsafePointer<Float>) -> SIMD3<Double> {
+            Self.sample(table, dimension, (x + sh).clamped(lowerBound: zero, upperBound: one))
         }
         // The small copy has the grain averaged out, but the scan shows it, and through the curve's shoulder and
         // black clip grain shifts the average: evaluate each sample at ± its local grain (exact to second order for
         // Gaussian noise; mostly shared by the channels, so one sign for all three).
-        func seen(_ x: [Double], _ gain: Double) -> [Double] {
-            guard grainSD > 0 else { return scanned(x, gain) }
-            let o = scanned(x, gain)
-            let tone = grainTexture == nil ? 1 : c.grainStrength(luminance: 0.2126 * o[0] + 0.7152 * o[1] + 0.0722 * o[2])
-            let sigma = (0..<3).map { k -> Double in
-                let d = max(c.scanDensity[0] + x[k] * dR, 0)
-                return tone * grainSD * pow(d + c.grainFloor, c.grainPower) * d / (d + c.grainFade) / dR
+        let grainy = grainSD > 0, byTone = grainTexture != nil, tones = Constants.Tones(c.grainTone)
+        let dyes = !grainy ? [] : samples.map { x -> (d: SIMD3<Double>, p: SIMD3<Double>) in
+            var d = zero, p = zero
+            for k in 0..<3 { d[k] = max(c.scanDensity[0] + x[k] * dR, 0); p[k] = pow(d[k] + c.grainFloor, c.grainPower) }
+            return (d, p)
+        }
+        let fade = c.grainFade
+        func each<T>(_ body: (Int, UnsafePointer<Float>) -> T) -> [T] {
+            let n = samples.count, parts = 24
+            return [T](unsafeUninitializedCapacity: n) { out, count in
+                let base = out.baseAddress!
+                table.withUnsafeBufferPointer { t in
+                    DispatchQueue.concurrentPerform(iterations: parts) { part in
+                        for i in (n * part / parts)..<(n * (part + 1) / parts) { (base + i).initialize(to: body(i, t.baseAddress!)) }
+                    }
+                }
+                count = n
             }
-            let up = scanned((0..<3).map { x[$0] + sigma[$0] }, gain), down = scanned((0..<3).map { x[$0] - sigma[$0] }, gain)
-            return (0..<3).map { 0.5 * (up[$0] + down[$0]) }
+        }
+        func seen(_ i: Int, _ sh: SIMD3<Double>, _ table: UnsafePointer<Float>) -> SIMD3<Double> {
+            let x = samples[i], o = scanned(x, sh, table)
+            guard grainy else { return o }
+            let tone = byTone ? tones.value(0.2126 * o.x + 0.7152 * o.y + 0.0722 * o.z) : 1
+            let (d, p) = dyes[i]
+            var sigma = zero
+            for k in 0..<3 { sigma[k] = tone * grainSD * p[k] * d[k] / (d[k] + fade) / dR }
+            return 0.5 * (scanned(x + sigma, sh, table) + scanned(x - sigma, sh, table))
         }
         func luminance(_ gain: Double, grain: Bool = true) -> [Double] {
-            samples.map { s in
-                let o = grain ? seen(s, gain) : scanned(s, gain); return 0.2126 * o[0] + 0.7152 * o[1] + 0.0722 * o[2]
+            let sh = shift(gain)
+            return each { i, t in
+                let o = grain ? seen(i, sh, t) : scanned(samples[i], sh, t); return 0.2126 * o.x + 0.7152 * o.y + 0.0722 * o.z
             }
         }
         func percentile(_ y: [Double], _ p: Double) -> Double {
-            let s = y.sorted(); return s[min(s.count - 1, max(0, Int(Double(s.count) * p / 100)))]
+            var s = y; vDSP.sort(&s, sortOrder: .ascending); return s[min(s.count - 1, max(0, Int(Double(s.count) * p / 100)))]
         }
         func inverse(_ y: Double) -> Double {                       // x where the shoulder gives y
             let y = min(max(y, 1e-4), 0.999), a = 1 / (W * W), b = 1 - y
@@ -1052,17 +1184,20 @@ struct PhysicalFilm {
         guard gain.isFinite else { return nil }
         // film base per channel: where it lands at this gain, and where it belongs (gain 1, made neutral)
         let baseIn = baseDensity.map { ($0 - c.scanDensity[0]) / dR }      // the film base as read, after the lab's correction
-        let base = scanned(baseIn, gain), home = scanned(baseIn, 1).reduce(0, +) / 3
+        let bare = SIMD3(baseIn[0], baseIn[1], baseIn[2])
+        let base = table.withUnsafeBufferPointer { t in let o = scanned(bare, shift(gain), t.baseAddress!); return [o.x, o.y, o.z] }
+        let home = table.withUnsafeBufferPointer { t in let o = scanned(bare, shift(1), t.baseAddress!); return (o.x + o.y + o.z) / 3 }
         // Both ways: the lab's colour balance moves each channel's base up or down, and the scanner puts every
         // channel's own base at black before the balance shows, so a warm light stays warm down into the shadows.
         // (Correcting only the channels it lifted crushed the lab-lowered red in dark tones: lamp-lit frames went
         // olive, more so the darker they were.) The neutral remainder is taken out by the auto-black below.
         let lift = base.map { min(0.2, max(-0.2, $0 - home)) }
         // v = (o − lift) / (1 − lift) per channel, then the darkest 0.5% to black: w = (v − b) / (1 − b)
-        let yv = samples.map { s -> Double in
-            let o = seen(s, gain)
-            let v = (0..<3).map { (o[$0] - lift[$0]) / (1 - lift[$0]) }
-            return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]
+        let sh = shift(gain), lifts = SIMD3(lift[0], lift[1], lift[2])
+        let yv = each { i, t -> Double in
+            let o = seen(i, sh, t)
+            let v = (o - lifts) / (1 - lifts)
+            return 0.2126 * v.x + 0.7152 * v.y + 0.0722 * v.z
         }
         let lo = percentile(yv, c.blackPercentile)
         let b = min(0.06, max(0, lo - c.blackTarget))
@@ -1077,7 +1212,10 @@ struct PhysicalFilm {
         let t = min(1, max(0, (percentile(yv, 98) - b) / (1 - b)))
         let t1 = t * pow(midLift, Self.liftWeight(t, toe: toe)), t2 = t1 * Self.contrastGain(t1, c.midContrast ?? 0, pivot: middle)
         let top = min(100, 116 * (t2 > 0.008856 ? cbrt(t2) : 7.787 * t2 + 16.0 / 116) - 16)
-        return (gain, scale, bias, midLift, toe, middle, top)
+        // and how light the brightest tenth scans before the lift (L*)
+        let y90 = percentile(luminance(gain, grain: false), 90)
+        let bright = 116 * (y90 > 0.008856 ? cbrt(y90) : 7.787 * y90 + 16.0 / 116) - 16
+        return (gain, scale, bias, midLift, toe, middle, top, bright)
     }
 
     /// Highlights, L* in and out. `raise` L* is added at `top` (the frame's brightest areas), fading to none well below it and at
@@ -1120,6 +1258,8 @@ struct PhysicalFilm {
         var greyGreen = 0.0                              // near-greys keep this much less of a green tinge, and it isn't brought out
         var skyPale = 0.0                                // bright blues keep this much less of what they hold above the scans' strength
         var skyWeakTurn = 0.0                            // weak blues turn this many degrees further
+        var shadeBlue = 0.0                              // darker blues stay slate instead of taking the sky's turn toward cyan
+        var blueLight = 0.0                              // 1 when the whole scene is lit by blue shade: then pale blues are shade too
         var skyTurn = 0.0                                // blues turn this many degrees from violet toward cyan
         var denseWarm = 0.0                              // dense negatives: b* given back to their cold near-greys
         var isActive: Bool { denseWarm > 0.01 || orangeDensity > 0.001 || lampRed > 0.001 || gold > 0.001 || lampGlow > 0.001 || shadowCool > 0.01 || skyTurn > 0.01 || greenTurn > 0.01 || greenCalm > 0.001 || leafTurn > 0.01 || pineTurn > 0.01 || skinTurn > 0.01 || vibrance > 0.001 || highlightWarmth > 0.01 || castFade > 0.001 || redDensity > 0.001 || lampWhites > 0.001 }
@@ -1127,6 +1267,10 @@ struct PhysicalFilm {
         static func ramp(_ v: Double, _ from: Double, _ to: Double) -> Double {
             let t = min(1, max(0, (v - from) / (to - from))); return t * t * (3 - 2 * t)
         }
+
+        /// How much a blue counts as shade, not sky. The sky's turn was fitted on skies but reached every blue, so white sheets in window
+        /// shade printed teal (hue 247). In 683 daylight scans blues sit at hue 278 at L* 20-35, 268 at 35-50, 259 at 50-65 and 252 at 65-80.
+        func shade(_ l: Double) -> Double { shadeBlue * max(1 - Self.ramp(l, 34, 54), blueLight * (1 - Self.ramp(l, 84, 97))) }
 
         /// Lab in, Lab out (D65).
         func applyLab(_ l: Double, _ a0: Double, _ b0: Double) -> (Double, Double) {
@@ -1158,6 +1302,7 @@ struct PhysicalFilm {
                 // a pink or lavender tinge in a grey is a cast to a lab, not a colour to bring out
                 let lavender = a > 0 ? Self.ramp((a - b) / max(c, 1e-6), 0, 0.7) * (1 - Self.ramp(c, 8, 20)) : 0
                 let g = 1 + vibrance * skin * (1 - lavender) * Self.ramp(l, 5, 25) * min(1, c / 6) * (1 - Self.ramp(c, 14, 44))
+                    * (b < 0 ? 1 - shade(l) * Self.ramp(-b, 2, 8) * Self.ramp(-b - abs(a), 0, 5) : 1)      // shade's blue is a cast, not a colour to bring out
                 a *= g; b *= g
                 if greyGreen > 0 { a += (green - a) * tinge }
             }
@@ -1220,7 +1365,10 @@ struct PhysicalFilm {
             if skyTurn > 0, h < 0 {
                 let blue = Self.ramp(h, -128, -112) * (1 - Self.ramp(h, -88, -60))
                 // weak blues sit at hue 244, strong ones at 250-257
-                h -= (skyTurn + skyWeakTurn * (1 - Self.ramp(c, 14, 26))) * blue * Self.ramp(c, 3, 9)
+                let shaded = shade(l)
+                h -= (skyTurn + skyWeakTurn * (1 - Self.ramp(c, 14, 26))) * blue * Self.ramp(c, 3, 9) * (1 - shaded)
+                // Shade turns to slate, hue 260: short of the scans' median in the darks, because past that a grey reads lavender.
+                if h < -100 { h += 0.75 * shaded * blue * Self.ramp(c, 3, 9) * (-100 - h) }
                 // Film's blue fades as a sky gets lighter: the strongest tenth of it holds chroma 22 at L* 55, 19 at 75, 16 at 85 in 90 scans.
                 let most = 27 - 11 * Self.ramp(l, 55, 90)
                 if skyPale > 0, c > most { c -= skyPale * blue * Self.ramp(l, 50, 68) * (c - most) }
@@ -1326,6 +1474,33 @@ struct PhysicalFilm {
         return (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
     }
 
+    /// The colour the warmest bulbs lose, in gamma-encoded RGB: saturation goes from `from` to `to`, except that the light falling off round a
+    /// lamp (hue over 70) and strong red or orange paint are spared some of it. What is calmed also turns up to `gold` degrees toward
+    /// yellow: at that strength the scans are golden and ours came out pinkish beige. Ramps are wide, or hands and pumpkins turn blotchy.
+    static func hotCube(from: Double, to: Double, keep: [Double], gold: Double, dimension n: Int = 33) -> Data {
+        func lin(_ v: Double) -> Double { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+        var cube = [Float](repeating: 1, count: n * n * n * 4)
+        for b in 0..<n { for g in 0..<n { for r in 0..<n {
+            let v = [r, g, b].map { Double($0) / Double(n - 1) }, y = 0.2125 * v[0] + 0.7154 * v[1] + 0.0721 * v[2]
+            func at(_ s: Double) -> [Double] { v.map { min(1, max(0, y + ($0 - y) * s)) } }
+            var spared = 0.0
+            _ = Tint.lab(at(from).map(lin)) { l, a, b in
+                let c = (a * a + b * b).squareRoot(), h = atan2(b, a) * 180 / .pi                      // skin: hue 53-68, chroma 33-64
+                let glow = Tint.ramp(h, 63, 78) * (1 - Tint.ramp(h, 104, 118)) * Tint.ramp(l, 24, 56) * Tint.ramp(c, 8, 20)
+                let red = max(Tint.ramp(h, -10, 15) * (1 - Tint.ramp(h, 40, 56)) * Tint.ramp(c, 36, 62), Tint.ramp(h, 20, 40) * (1 - Tint.ramp(h, 75, 90)) * Tint.ramp(c, 48, 76))
+                spared = max(keep[0] * glow, keep[1] * red); return (l, a, b)
+            }
+            let turned = Tint.lab(at(to + (from - to) * spared).map(lin)) { l, a, b in
+                let c = (a * a + b * b).squareRoot(), h = atan2(b, a) * 180 / .pi
+                let t = (h + gold * Tint.ramp(h, 56, 72) * (1 - Tint.ramp(h, 76, 90)) * Tint.ramp(c, 8, 20)) * .pi / 180
+                return (l, c * cos(t), c * sin(t))
+            }
+            let out = turned.map { v in let v = min(1, max(0, v)); return v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1 / 2.4) - 0.055 }, o = ((b * n + g) * n + r) * 4
+            for k in 0..<3 { cube[o + k] = Float(out[k]) }
+        } } }
+        return cube.withUnsafeBufferPointer { Data(buffer: $0) }
+    }
+
     /// 1 where a colour could be pale blue sky, 0 elsewhere (in a strong blue sky branches stand out by themselves, and lost colour
     /// showed as a pale outline).
     static func skyBesideCube(dimension n: Int = 33) -> Data {
@@ -1408,8 +1583,23 @@ struct PhysicalFilm {
         return cube.withUnsafeBufferPointer { Data(buffer: $0) }
     }
 
+    /// The same lookup as `sampleCube`, without arrays.
+    @inline(__always) static func sample(_ t: UnsafePointer<Float>, _ n: Int, _ x: SIMD3<Double>) -> SIMD3<Double> {
+        let p = x * Double(n - 1)
+        let ix = min(n - 2, max(0, Int(p.x))), iy = min(n - 2, max(0, Int(p.y))), iz = min(n - 2, max(0, Int(p.z)))
+        let fx = p.x - Double(ix), fy = p.y - Double(iy), fz = p.z - Double(iz)
+        var out = SIMD3<Double>()
+        for corner in 0..<8 {
+            let dr = corner & 1, dg = (corner >> 1) & 1, db = (corner >> 2) & 1
+            let wgt = (dr == 1 ? fx : 1 - fx) * (dg == 1 ? fy : 1 - fy) * (db == 1 ? fz : 1 - fz)
+            let o = (((iz + db) * n + (iy + dg)) * n + (ix + dr)) * 4
+            out += wgt * SIMD3(Double(t[o]), Double(t[o + 1]), Double(t[o + 2]))
+        }
+        return out
+    }
+
     /// Trilinear lookup in a float RGBA colour cube (red fastest), input 0–1 per channel.
-    private func sampleCube(_ t: [Float], _ n: Int, _ x: [Double]) -> [Double] {
+    func sampleCube(_ t: [Float], _ n: Int, _ x: [Double]) -> [Double] {
         let p = x.map { $0 * Double(n - 1) }
         let i = p.map { min(n - 2, max(0, Int($0))) }
         let f = (0..<3).map { p[$0] - Double(i[$0]) }
@@ -1489,6 +1679,13 @@ struct PhysicalFilm {
 
     // MARK: helpers
 
+    /// A finished scan with a custom stock's sliders, or the exposure dial, applied.
+    func adjusted(_ scan: CIImage, _ controls: PrintControls) -> CIImage {
+        guard controls.changesPrint else { return scan }
+        return cube(clamp01(scan).applyingFilter("CILinearToSRGBToneCurve"), controls.cube(), 33)
+            .applyingFilter("CISRGBToneCurveToLinear").cropped(to: scan.extent)
+    }
+
     private func cube(_ img: CIImage, _ data: Data, _ dimension: Int) -> CIImage {
         let f = CIFilter.colorCube()
         f.inputImage = img
@@ -1541,11 +1738,51 @@ struct PhysicalFilm {
         return px.prefix(3).map(Double.init)
     }
 
-    private func blur(_ img: CIImage, sigma: Double, extent: CGRect) -> CIImage {
+    fileprivate func blur(_ img: CIImage, sigma: Double, extent: CGRect) -> CIImage {
         guard sigma > 0.3 else { return img }
         // Cropped first: a colour matrix with a bias has no edge (its outside is opaque black), so there was nothing to
         // clamp and the blur pulled that black into the frame's outermost pixels.
         return img.cropped(to: extent).clampedToExtent().applyingGaussianBlur(sigma: sigma).cropped(to: extent)
+    }
+
+    /// Blurs too wide to need every pixel, from one quarter-size copy worked out when first needed: the same softness, and the final
+    /// print's tiles then read a small picture instead of working out everything under the blur again.
+    private final class Soft {
+        private let film: PhysicalFilm, img: CIImage, extent: CGRect, context: CIContext
+        private let before = 2.0                                  // px: averages the area each small pixel covers; part of the blur, so taken off the rest
+        init(_ film: PhysicalFilm, _ img: CIImage, _ extent: CGRect, _ context: CIContext) {
+            self.film = film; self.img = img; self.extent = extent; self.context = context
+        }
+
+        private lazy var small: CIImage = {
+            let e = extent, w = (e.width / 4).rounded(.up), h = (e.height / 4).rounded(.up)
+            return film.settled(img.cropped(to: e).clampedToExtent().applyingGaussianBlur(sigma: before)
+                .transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+                .transformed(by: CGAffineTransform(scaleX: w / e.width, y: h / e.height))
+                .cropped(to: CGRect(x: 0, y: 0, width: w, height: h)), context: context)
+        }()
+
+        func blurred(_ sigma: Double) -> CIImage {
+            guard sigma > 12 else { return film.blur(img, sigma: sigma, extent: extent) }
+            let e = extent, s = small.extent
+            return small.clampedToExtent().applyingGaussianBlur(sigma: (sigma * sigma - before * before).squareRoot() / 4)
+                .transformed(by: CGAffineTransform(scaleX: e.width / s.width, y: e.height / s.height))
+                .transformed(by: CGAffineTransform(translationX: e.minX, y: e.minY)).cropped(to: e)
+        }
+    }
+
+    /// The picture, worked out now and kept in memory (half float, as Core Image's own steps are). If there's no room, as it was.
+    fileprivate func settled(_ img: CIImage, context: CIContext) -> CIImage {
+        let e = img.extent.integral
+        guard e.width > 0, e.height > 0, !e.isInfinite else { return img }
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(nil, Int(e.width), Int(e.height), kCVPixelFormatType_64RGBAHalf,
+                            [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary, kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary, &buffer)
+        guard let buffer else { return img }
+        context.render(img.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY)), to: buffer,
+                       bounds: CGRect(origin: .zero, size: e.size), colorSpace: nil)
+        return CIImage(cvPixelBuffer: buffer, options: [.colorSpace: NSNull()])
+            .transformed(by: CGAffineTransform(translationX: e.minX, y: e.minY)).cropped(to: img.extent)
     }
 
     private func diag(_ v: Double) -> [[Double]] { [[v, 0, 0], [0, v, 0], [0, 0, v]] }

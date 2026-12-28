@@ -54,7 +54,7 @@ enum Finisher {
             let ink: UIColor = black ? UIColor(white: 0.85, alpha: 1) : UIColor(white: 0.18, alpha: 1)
             let font = UIFont.monospacedSystemFont(ofSize: short * 0.022, weight: .medium)
             let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: ink, .kern: short * 0.003]
-            let left = NSAttributedString(string: "LATENT", attributes: attrs)
+            let left = NSAttributedString(string: "CARAMEL", attributes: attrs)
             let right = NSAttributedString(string: stock.displayName.uppercased(), attributes: attrs)
             let y = photo.maxY + (size.height - photo.maxY) / 2 - left.size().height / 2
             left.draw(at: CGPoint(x: photo.minX, y: y))
@@ -152,7 +152,7 @@ enum Finisher {
                     x += sz.width + 0.14 * mm
                 }
             }
-            edgePrint("LATENT \(stock.name.uppercased()) \(stock.iso)", at: ends + w * CGFloat(r.range(0.03...0.08)))
+            edgePrint("CARAMEL \(stock.name.uppercased()) \(stock.iso)", at: ends + w * CGFloat(r.range(0.03...0.08)))
             edgePrint("\(frameNo)", at: ends + w * CGFloat(r.range(0.44...0.50)))
             edgePrint("▸\(frameNo)A", at: ends + w * CGFloat(r.range(0.83...0.88)))
 
@@ -378,6 +378,11 @@ enum Finisher {
 // MARK: - Encoding
 
 enum JPEGEncoder {
+    /// The app's name, as it's written into every print.
+    static let software = "Caramel"
+    /// Whether a photo is one of ours. The app was called Latent until 27 Dec 2026.
+    static func wrote(_ software: String?) -> Bool { software == Self.software || software == "Latent" }
+
     /// Writes a JPEG carrying the capture's EXIF/GPS (only the metadata dictionaries; sizes and orientation are reset).
     static func encode(_ cg: CGImage, metadata: [String: Any]) throws -> Data {
         let data = NSMutableData()
@@ -391,7 +396,7 @@ enum JPEGEncoder {
         props[kCGImagePropertyOrientation as String] = 1
         if var tiff = props[kCGImagePropertyTIFFDictionary as String] as? [String: Any] {
             tiff[kCGImagePropertyTIFFOrientation as String] = 1
-            tiff[kCGImagePropertyTIFFSoftware as String] = "Latent"
+            tiff[kCGImagePropertyTIFFSoftware as String] = software
             props[kCGImagePropertyTIFFDictionary as String] = tiff
         }
         if var exif = props[kCGImagePropertyExifDictionary as String] as? [String: Any] {

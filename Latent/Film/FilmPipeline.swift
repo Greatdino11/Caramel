@@ -6,7 +6,7 @@ import UIKit
 
 enum FilmPipeline {
     static func apply(stock: FilmStock, to scene: CIImage, options: DevelopOptions, cube: Data, context: CIContext, labEV: Double = 0,
-                      cubeDimension: Int = LUT.dimension, depth: CIImage? = nil) -> CIImage {
+                      cubeDimension: Int = LUT.dimension, depth: CIImage? = nil, sample: Bool = false) -> CIImage {
         var img = crop(scene, to: options.aspect, shift: options.cropShift ?? 0)
         let extent = img.extent
         let short = min(extent.width, extent.height)
@@ -44,9 +44,16 @@ enum FilmPipeline {
             // Finished (SDR) sources: their mid-grey sits a little above the scene's 0.18.
             // In dim light the film gets less than the phone's sensor did: up to two stops under, like a real film camera.
             let under = options.sceneReferred ? -filmUnderexposure(options, filmISO: Double(stock.iso)) : -0.32
-            let source = img.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: under])
+            // The exposure dial. Up: the film gets that much more light, as in a film camera, which opens up its creamy pale tones. Down: the
+            // film is exposed as usual and printed darker. Starved of light instead, its blacks went maroon; scanned darker, its greys violet.
+            let dial = (options.dial ?? 0) + options.exposure, darker = max(0, -dial)
+            let source = img.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: under + darker])
             let grainUser = Self.physicalGrain(slider: options.grainAmount)
                 * (options.processZero == true ? 0.75 : 1) * (1 + 0.8 * (options.expired ?? 0))
+            // A custom stock's grain slider multiplies that, up to the strongest the film was made for.
+            let asked = grainUser * grainLightFactor(iso: options.iso)
+            let grain = stock.controls.grain <= 1 ? asked * stock.controls.grain
+                : max(asked, min(asked * stock.controls.grain, film.c.grainMost ?? .infinity))
             // The light's own colour: RAW frames carry how far the camera's white balance moved them from daylight,
             // and daylight film sees the light as it was (the lab's correction then takes out only part of it).
             var lit = source
@@ -66,7 +73,7 @@ enum FilmPipeline {
                 lit = aberration(lit, amount: 0.0012 * stock.aberration * (options.crisp == true ? 0.5 : 1), extent: extent)
             }
             if options.flareStrength > 0, stock.flare > 0,
-               let hot = highlightMask(exposedScene, threshold: options.sceneReferred ? 2.5 : 0.93, extent: extent) {
+               let hot = highlightMask(exposedScene, threshold: (options.sceneReferred ? 2.5 : 0.93) * pow(2, dial), extent: extent) {
                 lit = flare(lit, mask: hot, amount: options.flareStrength, sceneReferred: options.sceneReferred, stock: stock,
                             extent: extent, short: short, context: context)
             }
@@ -75,15 +82,21 @@ enum FilmPipeline {
             var clip: Double? = nil
             if options.sceneReferred {
                 let castY = (options.lightCast?.count == 3) ? 0.2126 * options.lightCast![0] + 0.7152 * options.lightCast![1] + 0.0722 * options.lightCast![2] : 1
-                clip = 15 * pow(2, ev + under) * castY
+                clip = 15 * pow(2, ev + under + darker) * castY
             }
             // Developed, then scanned: Latent's lab scanner choice picks the scanner (none: a plain scan).
             let style = options.scanner?.rawValue ?? "plain"
             var printed = film.develop(lit, micronsPerPixel: 36000 / Double(max(extent.width, extent.height)),
-                                       grain: grainUser * grainLightFactor(iso: options.iso), seed: options.seed, context: context,
+                                       grain: grain, seed: options.seed, context: context,
                                        style: style, chromaNoisePixels: chromaNoisePixels(iso: options.iso, sceneReferred: options.sceneReferred),
                                        clipLuminance: clip, underexposure: -under, daylight: daylightShare(options.lightCast),
-                                       lightCast: options.lightCast)
+                                       sunlight: sunlight(options), lightCast: options.lightCast,
+                                       halation: options.halation ? stock.controls.halation : 0,
+                                       overexposed: max(0, dial),
+                                       metering: sample ? 120 : 360)      // a ninth of the points: a second less for a picture this small
+            var controls = stock.controls
+            controls.darker = darker
+            printed = film.adjusted(printed, controls)
             // Partial strength: blend toward the plain print (the cube is mostly neutral then).
             let strength = min(1, max(0, options.strength ?? 1))
             if strength < 0.999 {
@@ -131,7 +144,7 @@ enum FilmPipeline {
             // Adding three opaque layers sums alpha to 3 as well: scale the (un-premultiplied) colour back up and
             // set alpha to 1 again.
             let sum = glow(short * 0.012, stock.mist * 0.45)
-                .applyingFilter("CIAdditionCompositing", parameters: [kCIInputBackgroundImageKey: glow(short * 0.07, stock.mist * 0.65)])
+                .applyingFilter("CIAdditionCompositing", parameters: [kCIInputBackgroundImageKey: glow(short * 0.07, stock.mist * stock.mistVeil * 0.65)])
                 .applyingFilter("CIAdditionCompositing", parameters: [kCIInputBackgroundImageKey: img])
             img = sum.applyingFilter("CIColorMatrix", parameters: [
                 "inputRVector": CIVector(x: 3, y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: 3, z: 0, w: 0),
@@ -191,6 +204,14 @@ enum FilmPipeline {
             let mix = CIFilter.dissolveTransition()
             mix.inputImage = img; mix.targetImage = soft; mix.time = Float(min(1, stock.softness * 0.9 * (options.crisp == true ? 0.45 : 1)))
             img = mix.outputImage ?? img
+        }
+
+        // 6b. A camera's own sharpening: a small radius, so fine detail comes up without outlines round it.
+        if stock.detail > 0 {
+            let sharp = CIFilter.unsharpMask()
+            sharp.inputImage = img.clampedToExtent()
+            sharp.radius = Float(short * 0.0006); sharp.intensity = Float(stock.detail)
+            img = sharp.outputImage?.cropped(to: extent) ?? img
         }
 
         // 7. Lateral chromatic aberration.
@@ -521,7 +542,7 @@ enum FilmPipeline {
         let size = max(1, short / 2400) * stock.grainSize * (1 + 0.15 * max(0, push))
         let target = 0.008 + 0.05 * strength                    // overall std, in gamma space
         let base = img.applyingFilter("CILinearToSRGBToneCurve")
-        let weight = toneWeight(base, extent: extent)
+        let weight = toneWeight(base, extent: extent, even: stock.cameraGrain)
         let mid = CIImage(color: CIColor(red: 0.5, green: 0.5, blue: 0.5, alpha: 1,
                                          colorSpace: CGColorSpace(name: CGColorSpace.linearSRGB)!)!).cropped(to: extent)
         let padded = extent.insetBy(dx: -24, dy: -24).integral
@@ -543,8 +564,8 @@ enum FilmPipeline {
             let region = coarse ? CGRect(x: padded.minX / 2, y: padded.minY / 2, width: padded.width / 2, height: padded.height / 2).integral : padded
             let m = CIFilter.colorMatrix()
             m.inputImage = whiteNoise(covering: region)
-            if stock.isMonochrome {
-                let v = CIVector(x: h, y: 0, z: 0, w: 0)
+            if stock.isMonochrome || stock.cameraGrain {
+                let v = CIVector(x: h * (stock.cameraGrain ? 0.85 : 1), y: 0, z: 0, w: 0)
                 m.rVector = v; m.gVector = v; m.bVector = v
             } else {
                 let r = layer.rows
@@ -553,7 +574,7 @@ enum FilmPipeline {
                 m.bVector = CIVector(x: r[2].0 * h, y: r[2].1 * h, z: r[2].2 * h, w: 0)
             }
             m.aVector = CIVector(x: 0, y: 0, z: 0, w: 0)
-            let bias = 0.5 - 0.5 * h
+            let bias = 0.5 - 0.5 * h * (stock.cameraGrain ? 0.85 : 1)
             m.biasVector = CIVector(x: bias, y: bias, z: bias, w: 1)
             guard let blurred = m.outputImage?.applyingGaussianBlur(sigma: sigma) else { continue }
             let raw = (coarse ? blurred.transformed(by: CGAffineTransform(scaleX: k, y: k)) : blurred).cropped(to: extent)
@@ -568,8 +589,9 @@ enum FilmPipeline {
     }
 
     /// How much grain each tone carries (gamma-encoded luminance in, weight out): a tent peaking at 0.45,
-    /// ~0.3 in deep shadow and ~0.2 in clipped white, smoothed by working on a quarter-size copy.
-    static func toneWeight(_ gammaImage: CIImage, extent: CGRect) -> CIImage {
+    /// ~0.3 in deep shadow and ~0.2 in clipped white, smoothed by working on a quarter-size copy. `even` holds the
+    /// shadows at nearly full strength.
+    static func toneWeight(_ gammaImage: CIImage, extent: CGRect, even: Bool = false) -> CIImage {
         let luma = CIVector(x: 0.2126, y: 0.7152, z: 0.0722, w: 0)
         func line(_ k: CGFloat, _ c: CGFloat) -> CIImage {
             let v = CIVector(x: luma.x * k, y: luma.y * k, z: luma.z * k, w: 0)
@@ -577,7 +599,7 @@ enum FilmPipeline {
                 "inputRVector": v, "inputGVector": v, "inputBVector": v, "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
                 "inputBiasVector": CIVector(x: c, y: c, z: c, w: 0)])
         }
-        let rising = line(2.0, 0.1)                 // (L + 0.05) · 2
+        let rising = even ? line(3.2, 0.35) : line(2.0, 0.1)     // (L + 0.05) · 2
         let falling = line(-1.818, 1.818)           // (1 − L) · 1.818
         let tent = rising.applyingFilter("CIMinimumCompositing", parameters: [kCIInputBackgroundImageKey: falling])
             .applyingFilter("CIColorClamp", parameters: ["inputMinComponents": CIVector(x: 0, y: 0, z: 0, w: 1),
@@ -610,6 +632,13 @@ enum FilmPipeline {
         let filmShutter = max(1.0 / 30, (options.shutter ?? 0) > 1.0 / 15 ? options.shutter! : 0)
         let needed = log2(2.8 * 2.8 / filmShutter) - log2(filmISO / 100)
         return min(2, max(0, needed - sceneEV))
+    }
+
+    /// 1 for a scene as bright as daylight outdoors (EV 10 and up, at ISO 100), 0 at EV 8 and below: indoors, at night, with
+    /// flash, for finished photos and where the brightness wasn't recorded.
+    static func sunlight(_ options: DevelopOptions) -> Double {
+        guard options.sceneReferred, options.flashFired != true, let ev = options.sceneEV, ev.isFinite else { return 0 }
+        return daylightShare(options.lightCast) * min(1, max(0, (ev - 8) / 2))
     }
 
     static func chromaNoisePixels(iso: Double?, sceneReferred: Bool) -> Double {

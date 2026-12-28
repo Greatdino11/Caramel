@@ -26,6 +26,9 @@ final class PhotosSync: NSObject, PHPhotoLibraryChangeObserver {
         sync()
     }
 
+    /// Call before putting frames back: takes in the deletions so far, so they don't count against the frames after.
+    func catchUp() { sync() }
+
     nonisolated func photoLibraryDidChange(_ changeInstance: PHChange) {
         Task { @MainActor in self.scheduleSync() }
     }
@@ -66,8 +69,8 @@ final class PhotosSync: NSObject, PHPhotoLibraryChangeObserver {
                 .enumerateObjects { asset, _, _ in present.insert(asset.localIdentifier) }
         }
         let plan = Self.plan(linked: linked, deleted: deleted, trashed: trashed, present: present)
-        for base in plan.trash { if let item = roll.item(id: base) { roll.trash(item) } }
-        for base in plan.restore { roll.restore(base: base) }
+        if !plan.trash.isEmpty { roll.trash(plan.trash.compactMap { roll.item(id: $0) }, photoToo: true) }
+        if !plan.restore.isEmpty { roll.restore(plan.restore) }
         if !plan.trash.isEmpty { onRemoved?(plan.trash.count) }
     }
 

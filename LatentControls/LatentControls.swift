@@ -7,6 +7,7 @@ struct LatentControlsBundle: WidgetBundle {
     var body: some Widget {
         OpenLatentControl()
         PhotoWidget()
+        LoadedWidget()
     }
 }
 
@@ -15,10 +16,10 @@ struct OpenLatentControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: "dev.latentcam.open") {
             ControlWidgetButton(action: OpenLatentIntent()) {
-                Label("Latent", systemImage: "camera.aperture")
+                Label("Caramel", image: "caramel.candy")
             }
         }
-        .displayName("Latent Camera")
-        .description("Open Latent to take a photo.")
+        .displayName("Caramel Camera")
+        .description("Open Caramel to take a photo.")
     }
 }

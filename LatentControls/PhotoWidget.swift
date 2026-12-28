@@ -1,5 +1,4 @@
 import AppIntents
-import ImageIO
 import SwiftUI
 import WidgetKit
 
@@ -15,8 +14,8 @@ enum PhotoChoice: String, AppEnum {
 }
 
 struct PhotoWidgetIntent: WidgetConfigurationIntent {
-    static let title: LocalizedStringResource = "Latent Photo"
-    static let description = IntentDescription("A photo from your Latent roll.")
+    static let title: LocalizedStringResource = "Caramel Photo"
+    static let description = IntentDescription("A photo from your Caramel roll.")
 
     @Parameter(title: "Show", default: .shuffle)
     var choice: PhotoChoice
@@ -24,9 +23,10 @@ struct PhotoWidgetIntent: WidgetConfigurationIntent {
 
 struct PhotoEntry: TimelineEntry {
     let date: Date
-    var image: UIImage?
-    var stock = ""
+    var image: CGImage?
+    var film = ""
     var taken: Date?
+    var base: String?
     var isPlaceholder = false
 }
 
@@ -48,9 +48,9 @@ struct PhotoProvider: AppIntentTimelineProvider {
         guard !feed.isEmpty else { return Timeline(entries: [PhotoEntry(date: .now)], policy: .never) }
         if configuration.choice == .latest {
             // The app reloads the widget whenever the roll changes.
-            return Timeline(entries: [entry(feed[0], at: .now, context: context)], policy: .never)
+            return Timeline(entries: [latest(in: context)], policy: .never)
         }
-        // A handful of different frames, a couple of hours apart, then shuffle again.
+        // A handful of different photos, a couple of hours apart, then shuffle again.
         let picks = Array(preferred(feed, for: context.family).shuffled().prefix(6))
         let entries = picks.enumerated().map { i, pick in
             entry(pick, at: Date.now.addingTimeInterval(Double(i) * Self.interval), context: context)
@@ -58,7 +58,11 @@ struct PhotoProvider: AppIntentTimelineProvider {
         return Timeline(entries: entries, policy: .atEnd)
     }
 
-    /// The wide widget looks best with landscape frames, if there are enough of them.
+    func latest(in context: Context) -> PhotoEntry {
+        WidgetFeed.read().first.map { entry($0, at: .now, context: context) } ?? PhotoEntry(date: .now)
+    }
+
+    /// The wide widget looks best with landscape photos, if there are enough of them.
     private func preferred(_ feed: [WidgetFeed.Entry], for family: WidgetFamily) -> [WidgetFeed.Entry] {
         guard family == .systemMedium else { return feed }
         let wide = feed.filter(\.landscape)
@@ -66,72 +70,29 @@ struct PhotoProvider: AppIntentTimelineProvider {
     }
 
     private func entry(_ pick: WidgetFeed.Entry, at date: Date, context: Context) -> PhotoEntry {
-        PhotoEntry(date: date, image: load(pick.file, for: context), stock: pick.stock, taken: pick.date)
-    }
-
-    /// Decodes just big enough for the widget, to stay inside the extension's memory budget.
-    private func load(_ file: String, for context: Context) -> UIImage? {
-        guard let url = WidgetFeed.folder?.appendingPathComponent(file),
-              let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        let side = max(context.displaySize.width, context.displaySize.height) * 2.5
-        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: min(max(side, 300), WidgetFeed.pixelSize),
-        ] as CFDictionary) else { return nil }
-        return UIImage(cgImage: cg)
+        PhotoEntry(date: date, image: WidgetFeed.picture(pick, filling: context.displaySize), film: pick.stock, taken: pick.date, base: pick.base)
     }
 }
 
 struct PhotoWidgetView: View {
     let entry: PhotoEntry
     @Environment(\.widgetFamily) private var family
-
-    private static let amber = Color(red: 1, green: 0.66, blue: 0.24)
+    @Environment(\.showsWidgetContainerBackground) private var hasBody
 
     var body: some View {
         Group {
-            if entry.image != nil || entry.isPlaceholder {
-                label
-            } else {
-                empty
-            }
-        }
-        .containerBackground(for: .widget) {
             if let image = entry.image {
-                Image(uiImage: image).resizable().scaledToFill()
+                // In the widget itself and not its background, which is taken away on a tinted Home Screen and in StandBy.
+                PhotoFace(image: image, film: entry.film, taken: family == .systemSmall ? nil : entry.taken)
+                    .clipShape(RoundedRectangle(cornerRadius: hasBody ? 0 : 18, style: .continuous))
+            } else if entry.isPlaceholder {
+                Color.clear
             } else {
-                Color(white: 0.07)
+                EmptyFace()
             }
         }
-    }
-
-    private var label: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Spacer()
-            if !entry.stock.isEmpty {
-                Text(entry.stock.uppercased())
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Self.amber)
-            }
-            if family != .systemSmall, let taken = entry.taken {
-                Text(taken.formatted(.dateTime.day().month(.abbreviated).year()))
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.85))
-            }
-        }
-        .shadow(color: .black.opacity(0.6), radius: 3)
-        .padding(12)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-    }
-
-    private var empty: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "camera.aperture").font(.system(size: 26)).foregroundStyle(Self.amber)
-            Text("Take a photo with Latent")
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
-        }
+        .containerBackground(WidgetInk.shell, for: .widget)
+        .widgetURL((entry.base.map(WidgetLink.photo) ?? .camera).url)
     }
 }
 
@@ -140,8 +101,8 @@ struct PhotoWidget: Widget {
         AppIntentConfiguration(kind: WidgetFeed.kind, intent: PhotoWidgetIntent.self, provider: PhotoProvider()) { entry in
             PhotoWidgetView(entry: entry)
         }
-        .configurationDisplayName("Latent Photo")
-        .description("A photo from your roll: shuffled every few hours, or your latest.")
+        .configurationDisplayName("Caramel Photo")
+        .description("A photo from your roll: a different one every few hours, or your latest.")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
         .contentMarginsDisabled()
     }

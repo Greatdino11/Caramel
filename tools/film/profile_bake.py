@@ -17,7 +17,7 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 LUTS = os.path.join(ROOT, 'tools/benchmark/fuji/gfx/gfx-eterna-55-3d-lut-v110/65Grid/F-Log2')
 OUT = os.path.join(ROOT, 'Latent/Film/Profile')
-PROFILES = {'street': 'CLASSIC-CHROME', 'memory': 'CLASSIC-Neg.'}
+PROFILES = {'street': 'CLASSIC-CHROME'}          # Street and Memory both print through it
 
 # F-Log2 Data Sheet Ver.1.1, 2-3
 A, B, C, D, E, F = 5.555556, 0.064829, 0.245281, 0.384316, 8.799461, 0.092864

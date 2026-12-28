@@ -197,6 +197,59 @@
   1.35,
   0.6
  ],
+ "lampSpeckle": [
+  [
+   0,
+   0.35
+  ],
+  [
+   8,
+   0.75
+  ],
+  [
+   18,
+   1.1
+  ],
+  [
+   35,
+   1.45
+  ],
+  [
+   55,
+   1.35
+  ],
+  [
+   75,
+   1.25
+  ],
+  [
+   92,
+   0.8
+  ],
+  [
+   100,
+   0.8
+  ]
+ ],
+ "lampSpeckleRows": [
+  [
+   -0.068,
+   0.643,
+   -0.575
+  ],
+  [
+   0.122,
+   -0.286,
+   0.164
+  ],
+  [
+   -1.007,
+   0.94,
+   0.067
+  ]
+ ],
+ "lampGreyEven": 1,
+ "lampGreenHold": 0.6,
  "grainTextureMicrons": 5.314437555358724,
  "whiteTarget": 0.92,
  "whitePercentile": 99.0,
@@ -223,6 +276,12 @@
  "labLatitude": 0.03,
  "underSaturationLoss": 0.12,
  "warmSaturationLoss": 0.2,
+ "hotSaturationLoss": 0.36,
+ "hotKeep": [
+  0.6,
+  0.85
+ ],
+ "hotGold": 3,
  "shadowWarmth": 0.75,
  "lampShadowWarmth": 0.95,
  "lampGold": 0.6,
@@ -1339,6 +1398,7 @@
  "leafTurn": 8,
  "skinTurn": 15,
  "skinCalm": 0.25,
+ "shadeBlue": 1,
  "skyWeakTurn": 6,
  "pineTurn": 12,
  "twigBlue": 0.6,
@@ -1347,5 +1407,7 @@
  "sunBoost": 0.15,
  "skyPale": 0.65,
  "greyGreen": 0.65,
- "plainHold": 0.8
+ "plainHold": 0.8,
+ "skyPlain": 1,
+ "starvedPlain": 1
 }

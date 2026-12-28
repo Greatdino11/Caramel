@@ -85,6 +85,10 @@ consts = {
     # grainTone and grainColourLight (colour in the grain [under a lamp, in daylight]) refitted to the 366 scans.
     'grainTone': [[0, 0.4], [16, 0.8], [30, 0.78], [42, 0.8], [55, 0.98], [75, 0.7], [90, 0.85], [100, 0.85]],
     'grainColourLight': [1.35, 0.6],
+    # Lamp grain (Swift only): colour specks laid on the print, not the negative, so they run green-yellow to magenta-blue as in 57 lamp-lit
+    # scans (a-b correlation -.2 to -.3; through the print it was +.2 to +.4). [L* of the print, strength]; the grey grain's own colour change is taken out.
+    'lampSpeckle': [[0, 0.35], [8, 0.75], [18, 1.1], [35, 1.45], [55, 1.35], [75, 1.25], [92, 0.8], [100, 0.8]],
+    'lampSpeckleRows': [[-0.068, 0.643, -0.575], [0.122, -0.286, 0.164], [-1.007, 0.94, 0.067]], 'lampGreyEven': 1, 'lampGreenHold': 0.6,
     # midFloor .2 -> .25, measured on the whole frame and its middle alike: 11 daylight scans have a median L* of 56 (middle
     # 55), Latent printed 50 (middle 48).
     # Highlights (Swift only): the brightest 2% sit near L* 94 in daylight scans and 89 indoors, never under 80; steady gain and
@@ -125,6 +129,9 @@ consts = {
     # Backlit frames (Swift only): the subject's lift took the dark parts of the sky from L* 64 to 76, electric blue and pale grey beside
     # white cloud. Where the surroundings are bright, 70% of the lift is left out, as a lab scanner evens a frame by area.
     'skyHold': 0.7,
+    # Sunlit frames metered on the sun itself (Swift only; brightest tenth under L* 60-70 before a strong lift): leaf turns, vibrance and sky hold left out.
+    # They took a grey sunset sky for foliage and printed it olive, with a brown arch round the sun.
+    'starvedPlain': 1,
     # Blue fades as a sky gets lighter: strongest tenth at chroma 19 at L* 75 and 16 at 85 in 90 scans, 32 and 27 in backlit frames here.
     'skyPale': 0.65,
     # Sun glints on cars got the full lamp boost and an orange blob each; in good daylight they get this share of it.
@@ -133,6 +140,8 @@ consts = {
     'greyGreen': 0.65,
     # Blind, 1.5 grain beat 1.0 on film everywhere but on plain mid-dark walls (0-4 there): those take this much less of the first half step past 1.
     'plainHold': 0.8,
+    # The same in open daylight sky (Swift only). At L* 75-85 35mm scans hold .65 (colour .91); at slider 1.5 ours went 1.02 to .76 (colour 1.14 to .92).
+    'skyPlain': 1,
     # Thin branches against white sky: darkest tenth L* 44 below the sky, 50 in the scans; now 47.
     'twigDepth': 10,
     # leafTurn: yellowish leaves toward green (hue 113 at L* 35-50, 118 in the scans). skinTurn/skinCalm: daylight faces sat at hue 30-45
@@ -161,6 +170,10 @@ consts = {
     # under warm lamplight even a full exposure starves the blue layer: a well-exposed lamp-lit frame lost too little
     # colour (chroma ~52 vs <= 41 in real scans). Applied as the larger of this and the underexposure loss.
     'warmSaturationLoss': 0.2,
+    # hot...: the same loss under the warmest bulbs (blue/red under 0.34, all of it by 0.14). Prints there ran to chroma 48-53 at L* 35-65
+    # where 96 lamp-lit scans hold 37-44. hotKeep: share of that extra loss that lamp glow and strong red/orange paint are spared;
+    # hotGold: degrees the calmed colours turn to gold (without it they lost to the old look: pinkish walls, salmon pumpkin; 5 goes olive).
+    'hotSaturationLoss': 0.36, 'hotKeep': [0.6, 0.85], 'hotGold': 3,
     # Warm colour left in the deepest shadows (fading in from L* 45 down to 12): real Gold 200 scans go near neutral there.
     # .45 and dayShadowCool 2.5 left daylight tones at L* 3-20 with two thirds of the scans' colour (3.4/6.2, scans 5.2/9.1);
     # .75 and 5 give 5.1/9.0. lampContrast 1: a quarter of a lamp-lit frame lies under L* 13 (scans 12), not 16.
@@ -180,6 +193,9 @@ consts = {
     'lampGold': 0.6, 'lampGoldTop': 0.25, 'lampUmber': 0.8, 'dayGold': 0.35, 'lampGlow': 0.3, 'lampOrangeDensity': 0.8,
     # twigBlue: share of a pale blue sky's colour taken off darker things against it (branches kept 45% of it, 31% in the scans).
     'twigBlue': 0.6,
+    # shadeBlue: darker blues, and every blue in a scene lit by shade alone, print slate (hue 260) instead of taking skyTurn, which was
+    # fitted on skies and made white sheets teal (hue 247; 683 scans 268-278 in the darks). Blind pairs: 16-0, nicer 16-0.
+    'shadeBlue': 1,
     'skyTurn': 9, 'skyWeakTurn': 6, 'greenTurn': 7, 'greenCalm': 0.5, 'dayShadowCool': 5,
     # Thin negatives scan grainier: at 2 stops under, shadow grain doubles (real Gold night scans: 2-3x a full exposure).
     'underGrainGain': 0.5,

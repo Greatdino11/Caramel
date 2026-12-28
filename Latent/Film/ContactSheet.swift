@@ -113,7 +113,7 @@ enum ContactSheet {
             half.draw(at: CGPoint(x: rect.maxX + gap / 2 - half.size().width / 2, y: band - half.size().height / 2))
             drawBarcode(at: CGPoint(x: rect.minX + 4, y: band - 0.45), context: c, color: pale.withAlphaComponent(0.28), rng: &rng)
             if i % 2 == 0 {
-                let name = NSAttributedString(string: "LATENT \(frame.stock.uppercased())", attributes: ink)
+                let name = NSAttributedString(string: "CARAMEL \(frame.stock.uppercased())", attributes: ink)
                 name.draw(at: CGPoint(x: rect.minX + 6, y: holeInset / 2 - name.size().height / 2))
             }
         }

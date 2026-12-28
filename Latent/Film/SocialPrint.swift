@@ -14,6 +14,10 @@ enum SocialPrint {
     /// `border`: the print's own border (white/black prints already carry their caption); otherwise a white card
     /// with the LATENT / stock caption under the photo.
     static func render(_ print: CGImage, format: Format, border: FrameStyle, stock: String) -> Data? {
+        image(print, format: format, border: border, stock: stock).jpegData(compressionQuality: 0.92)
+    }
+
+    static func image(_ print: CGImage, format: Format, border: FrameStyle, stock: String) -> UIImage {
         let size = format.size
         let black = border == .black
         let bordered = border == .white || border == .black
@@ -28,18 +32,17 @@ enum SocialPrint {
 
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1; format.opaque = true; format.preferredRange = .standard
-        let image = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+        return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
             paper.setFill(); ctx.fill(CGRect(origin: .zero, size: size))
             UIImage(cgImage: print).draw(in: photo)
             guard !bordered else { return }
             let font = UIFont.monospacedSystemFont(ofSize: size.width * 0.022, weight: .medium)
             let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: ink, .kern: size.width * 0.003]
-            let left = NSAttributedString(string: "LATENT", attributes: attrs)
+            let left = NSAttributedString(string: "CARAMEL", attributes: attrs)
             let right = NSAttributedString(string: stock.uppercased(), attributes: attrs)
             let y = photo.maxY + size.width * 0.03
             left.draw(at: CGPoint(x: photo.minX, y: y))
             right.draw(at: CGPoint(x: photo.maxX - right.size().width, y: y))
         }
-        return image.jpegData(compressionQuality: 0.92)
     }
 }

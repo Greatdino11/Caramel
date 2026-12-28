@@ -1,15 +1,36 @@
 import SwiftUI
 
-/// 3:4 live view with aspect mask, grid, level and focus reticle. Never shows the film look.
+/// 3:4 live view with the film around it, grid, level, meter and focus. Never shows the film's look.
 struct Viewfinder: View {
     @Environment(AppModel.self) private var model
-    @State private var focusPoint: CGPoint?
-    @State private var blink = false
+    @Environment(Finder.self) private var finder
+    @Environment(\.colorSchemeContrast) private var contrast
+    /// Something lies over part of it: the level keeps quiet.
+    var quiet = false
+    var openLook: () -> Void = {}
+
+    /// How often the film was changed: each time, the new one is wound on.
+    @State private var loads = 0
+    /// A finger down in the picture: where it would focus.
+    @State private var touch: CGPoint?
+    /// Where focus was put, and whether that's still being shown.
+    @State private var spot: CGPoint?
+    @State private var spotShown = false
+    @State private var fading: Task<Void, Never>?
     /// Split focus and exposure (two-finger tap): where each marker sits in the viewfinder; nil = combined.
     @State private var split: (focus: CGPoint, exposure: CGPoint)?
     @State private var points = PreviewPoints()
     /// Focus or exposure was put somewhere by hand (tap, lock or split): offer the way back to automatic.
     @State private var pointSet = false
+    /// The camera has a picture, and it has come up from black.
+    @State private var lit = false
+    /// The camera should have a picture by now and hasn't.
+    @State private var paused = false
+    @State private var pinch: (start: Int, atEnd: Bool)?
+    /// The picture gives a little with a pinch, before it steps to the next lens.
+    @State private var swell: CGFloat = 1
+
+    static let corner: CGFloat = 20
 
     var body: some View {
         let prefs = model.prefs
@@ -17,156 +38,343 @@ struct Viewfinder: View {
             .aspectRatio(3.0 / 4.0, contentMode: .fit)
             .overlay {
                 GeometryReader { geo in
-                    let frame = Self.frameRect(in: geo.size, aspect: prefs.aspect)
+                    let window = CGRect(origin: .zero, size: geo.size)
+                    let frame = Self.frameRect(in: geo.size, aspect: prefs.panoMode ? .r4x3 : prefs.aspect)
+                    let room = Self.room(in: window, frame: frame)
                     ZStack {
-                        source
-                        AspectMask(frame: frame)
-                        if prefs.showGrid { GridLines(frame: frame) }
-                        if prefs.showLevel { LevelLine(tilt: model.level.tilt).position(x: frame.midX, y: frame.midY) }
-                        if let p = focusPoint, split == nil { FocusReticle().position(p).allowsHitTesting(false) }
-                        if let s = split {
-                            SplitMarker(kind: .focus).position(s.focus)
-                                .gesture(drag(geo.size) { p in split?.focus = p; if let d = points.devicePoint(for: p) { model.camera.setFocus(at: d) } })
-                            SplitMarker(kind: .exposure).position(s.exposure)
-                                .gesture(drag(geo.size) { p in split?.exposure = p; if let d = points.devicePoint(for: p) { model.camera.setExposure(at: d) } })
+                        picture(window, frame)
+                        if usable {
+                            over(frame, window)
+                            instruments
+                                .frame(width: room.width, height: room.height)
+                                .position(x: room.midX, y: room.midY)
+                                .modifier(Hush())
+                            CountdownView(frame: frame)
+                            ExposingView(frame: frame)
                         }
-                        if model.camera.aeafLocked {
-                            Text("AE/AF LOCK")
-                                .font(Theme.mono(10, .bold)).foregroundStyle(.black)
-                                .padding(.horizontal, 8).padding(.vertical, 4)
-                                .background(Theme.amber, in: Capsule())
-                                .position(x: frame.midX, y: frame.minY + 18)
-                                .allowsHitTesting(false)
-                        }
-                        if pointSet || split != nil || model.camera.aeafLocked {
-                            Button {
-                                split = nil; focusPoint = nil; pointSet = false
-                                model.camera.resetToAuto()
-                                Feedback.selection()
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "arrow.counterclockwise").font(.system(size: 10, weight: .bold))
-                                    Text("AUTO").font(Theme.mono(10, .bold))
-                                }
-                                .foregroundStyle(Theme.amber)
-                                .padding(.horizontal, 10).padding(.vertical, 6)
-                                .background(.black.opacity(0.55), in: Capsule())
-                                .overlay(Capsule().stroke(Theme.amber.opacity(0.6), lineWidth: 1))
-                                .padding(8)                              // a bigger target than it looks
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Back to automatic focus and exposure")
-                            .position(x: frame.minX + 48, y: frame.minY + 24)
-                            .disabled(model.captureBusy)
-                            .transition(.opacity)
-                        }
-                        if prefs.panoMode {
-                            PanoGuide(frame: frame)
-                        }
-                        if prefs.showMeter {
-                            MatchNeedle(meter: model.camera.meter, manual: prefs.shutter > 0, simulated: model.camera.isSimulated)
-                                .position(x: frame.maxX - 62, y: frame.minY + 24)
-                                .allowsHitTesting(false)
-                        }
-                        if let p = model.exposing {
-                            // A long exposure is running: keep still.
-                            VStack(spacing: 10) {
-                                ZStack {
-                                    Circle().stroke(Color.white.opacity(0.2), lineWidth: 4)
-                                    Circle().trim(from: 0, to: p).stroke(Theme.amber, style: StrokeStyle(lineWidth: 4, lineCap: .round))
-                                        .rotationEffect(.degrees(-90))
-                                    Text("\(max(0, Int((model.exposingSeconds * (1 - p)).rounded(.up))))")
-                                        .font(.system(size: 34, weight: .bold, design: .monospaced)).foregroundStyle(Theme.amber)
-                                        .contentTransition(.numericText(countsDown: true))
-                                }
-                                .frame(width: 92, height: 92)
-                                Text("EXPOSING · HOLD STILL").font(Theme.mono(11, .bold)).foregroundStyle(Theme.amber)
-                            }
-                            .padding(18).background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 16))
-                            .animation(.linear(duration: 0.2), value: p)
-                            .position(x: frame.midX, y: frame.midY)
-                            .allowsHitTesting(false)
-                        }
-                        if let n = model.countdown {
-                            Text("\(n)")
-                                .font(.system(size: 96, weight: .bold, design: .monospaced)).foregroundStyle(Theme.amber)
-                                .shadow(color: .black.opacity(0.6), radius: 8)
-                                .contentTransition(.numericText(countsDown: true))
-                                .animation(.snappy, value: n)
-                                .position(x: frame.midX, y: frame.midY)
-                                .allowsHitTesting(false)
-                        }
-                        Color.black.opacity(blink ? 1 : 0).allowsHitTesting(false)
                     }
                     .coordinateSpace(name: "viewfinder")
-                    .animation(.snappy, value: prefs.aspect)
                 }
             }
-            .clipped()
-            .onChange(of: model.shutterTick) {
-                blink = true
-                withAnimation(.easeOut(duration: 0.18).delay(0.05)) { blink = false }
+            .task(id: hasPicture) { await comeUp() }
+            #if DEBUG
+            .task {
+                // "-finder focus", "lock", "split", "flip": what the fingers would do, three seconds in.
+                try? await Task.sleep(for: .seconds(3))
+                let p = CGPoint(x: 190, y: 230)
+                switch UserDefaults.standard.string(forKey: "finder") {
+                case "focus": pointSet = true; land(at: p)
+                case "lock": pointSet = true; land(at: p); model.camera.lock(at: p)
+                case "split": splitPoints(at: p, in: CGRect(x: 22, y: 0, width: 360, height: 540))
+                case "flip": finder.flip(model.camera)
+                default: break
+                }
             }
+            #endif
+            .task(id: missing) {
+                paused = false
+                guard missing else { return }
+                try? await Task.sleep(for: .seconds(1.8))
+                if !Task.isCancelled { withAnimation(Motion.fade) { paused = true } }
+            }
+            .onChange(of: Self.edgeName(prefs)) { loads += 1 }
             .onChange(of: prefs.showLevel) { model.updateSensors() }
+            .onChange(of: finder.turning) { if finder.turning { backToAuto() } }      // the other camera starts on automatic
+            .onChange(of: model.camera.aeafLocked) { _, locked in if !locked, !spotShown { spot = nil } }
     }
 
-    @ViewBuilder private var source: some View {
-        switch model.camera.status {
-        case .simulated:
-            Image(uiImage: SimulatedScene.preview).resizable().scaledToFill()
-                .scaleEffect(x: model.camera.position == .front ? -1 : 1, y: 1)
-                .onTapGesture(count: 2) { Task { await model.camera.flip() } }
-                .overlay(alignment: .topLeading) {
-                    Text("SIMULATOR · TEST SCENE")
-                        .font(Theme.mono(9, .semibold)).foregroundStyle(.white.opacity(0.7))
-                        .padding(6).background(.black.opacity(0.4)).padding(8)
-                }
-        case .running:
-            CameraPreview(session: model.camera.session, points: points, onTap: { layer, device in
-                // A panorama's locked exposure or a long exposure's manual settings mustn't be reset by a tap.
-                guard !model.captureBusy else { return }
-                split = nil                                     // one finger: back to combined focus and exposure
-                pointSet = true
-                model.camera.focus(at: device)
-                focusPoint = layer
-                Task { try? await Task.sleep(for: .seconds(1.2)); focusPoint = nil }
-            }, onDoubleTap: {
-                guard !model.captureBusy else { return }
-                pointSet = false; split = nil                   // the other camera starts on automatic
-                Task { await model.camera.flip() }
-            }, onLongPress: { layer, device in
-                guard !model.captureBusy else { return }
-                split = nil
-                pointSet = true
-                model.camera.lock(at: device)
-                focusPoint = layer
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-            }, onTwoFingerTap: { mid in
-                guard !model.captureBusy else { return }
-                // Two markers either side of where the fingers landed: square focuses, sun meters. Drag either.
-                let f = CGPoint(x: mid.x - 56, y: mid.y), e = CGPoint(x: mid.x + 56, y: mid.y)
-                split = (f, e)
-                pointSet = true
-                if let d = points.devicePoint(for: f) { model.camera.setFocus(at: d) }
-                if let d = points.devicePoint(for: e) { model.camera.setExposure(at: d) }
-                Feedback.selection()
-            })
-        case .unauthorized:
-            VStack(spacing: 12) {
-                Text("Camera access is off").font(Theme.mono(14, .semibold))
-                Button("Open Settings") {
-                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
-                }
-                .font(Theme.mono(13))
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black)
-        case .failed:
-            Text("Camera unavailable").font(Theme.mono(14)).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black)
-        case .idle:
+    // MARK: the picture
+
+    private func picture(_ window: CGRect, _ frame: CGRect) -> some View {
+        let prefs = model.prefs
+        let shape = RoundedRectangle(cornerRadius: Self.corner, style: .continuous)
+        return ZStack {
             Color.black
+            if usable { live(frame).scaleEffect(swell) } else { noPicture }
+            if usable {
+                Group {
+                    Color.black.opacity(lit ? 0 : 1)
+                    Curtain(tick: model.shutterTick, height: window.height)
+                    GateShape(frame: frame).fill(Self.film, style: FillStyle(eoFill: true))
+                    RoundedRectangle(cornerRadius: 2).stroke(.white.opacity(contrast == .increased ? 0.8 : 0.22), lineWidth: 1)
+                        .frame(width: frame.width, height: frame.height).position(x: frame.midX, y: frame.midY)
+                }
+                .allowsHitTesting(false).accessibilityHidden(true)
+                EdgePrint(position: Double(model.roll.items.count + 1 + loads), loads: loads, frame: frame, film: Self.edgeName(prefs))
+                    .animation(Motion.isReduced ? nil : .spring(duration: 0.55, bounce: 0.18), value: model.roll.items.count + loads)
+                if paused {
+                    NoPicture(title: "The camera is paused", text: "A call, another app or a hot iPhone can do that. It comes back by itself.",
+                              button: "Try again") { model.camera.setRunning(true) }
+                        .transition(.opacity)
+                }
+            }
+        }
+        .clipShape(shape)
+        .overlay {
+            // Glass set a little into the body: dark at its upper edge, a glint at the lower one.
+            shape.stroke(LinearGradient(colors: contrast == .increased ? [Theme.soft] : [Color(red: 0.021, green: 0.019, blue: 0.018), Theme.cream.opacity(0.10), Theme.cream.opacity(0.26)],
+                                        startPoint: .top, endPoint: .bottom), lineWidth: 1).accessibilityHidden(true)
+        }
+        .modifier(Turned(degrees: finder.turn))
+        .animation(Motion.move, value: prefs.aspect)
+        .animation(Motion.move, value: prefs.panoMode)
+    }
+
+    @ViewBuilder private func live(_ frame: CGRect) -> some View {
+        let simulated = model.camera.isSimulated
+        ZStack {
+            if simulated {
+                Image(uiImage: SimulatedScene.preview).resizable().scaledToFill()
+                    .scaleEffect(x: model.camera.position == .front ? -1 : 1, y: 1)
+                    .accessibilityHidden(true)
+            }
+            if simulated || model.camera.status == .running {
+                CameraPreview(session: simulated ? nil : model.camera.session, points: points,
+                              onTouch: { p in
+                                  touch = p.flatMap { !model.captureBusy && frame.contains($0) ? $0 : nil }
+                              }, onTap: { layer, device in
+                                  guard frame.contains(layer) else { return }
+                                  // A panorama's locked exposure or a long exposure's manual settings mustn't be reset by a tap.
+                                  if let busy = model.busyWord { finder.refuse(busy); return }
+                                  split = nil                                     // one finger: back to combined focus and exposure
+                                  pointSet = true
+                                  model.camera.focus(at: device)
+                                  land(at: layer)
+                              }, onDoubleTap: {
+                                  if let busy = model.busyWord { finder.refuse(busy); return }
+                                  finder.flip(model.camera)
+                              }, onLongPress: { layer, device in
+                                  guard frame.contains(layer) else { return }
+                                  if let busy = model.busyWord { finder.refuse(busy); return }
+                                  split = nil
+                                  pointSet = true
+                                  land(at: layer)
+                                  withAnimation(Motion.snap) { model.camera.lock(at: device) }
+                                  Feedback.lift()
+                              }, onTwoFingerTap: { mid in
+                                  if let busy = model.busyWord { finder.refuse(busy); return }
+                                  splitPoints(at: mid, in: frame)
+                              }, onPinch: pinched)
+                    .accessibilityElement()
+                    .accessibilityLabel("Viewfinder")
+                    .accessibilityValue(described)
+                    .accessibilityAction(named: "Lock focus and light on the middle") {
+                        guard !model.captureBusy, let d = points.devicePoint(for: CGPoint(x: frame.midX, y: frame.midY)) else { return }
+                        pointSet = true
+                        model.camera.lock(at: d)
+                    }
+                    .accessibilityAction(named: "Automatic focus and light") { if !model.captureBusy { backToAuto() } }
+                    .accessibilityAction(named: "Switch camera") { if !model.captureBusy { finder.flip(model.camera) } }
+            }
         }
     }
+
+    private var described: String {
+        let camera = model.camera
+        let lens = camera.lenses.first { $0.id == camera.selectedLens }.map { ", \($0.label) times" } ?? ""
+        return (camera.position == .front ? "Front camera" : "Back camera\(lens)") + (camera.aeafLocked ? ", focus and light locked" : "")
+    }
+
+    // MARK: over the picture
+
+    @ViewBuilder private func over(_ frame: CGRect, _ window: CGRect) -> some View {
+        let prefs = model.prefs
+        GridShape(frame: frame)
+            .stroke(.white.opacity(contrast == .increased ? 0.7 : 0.34), lineWidth: 0.5)
+            .shadow(color: .black.opacity(0.35), radius: 0.5)
+            .opacity(prefs.showGrid ? 1 : 0)
+            .animation(Motion.move, value: prefs.aspect)
+            .allowsHitTesting(false).accessibilityHidden(true)
+        if prefs.showLevel {
+            LevelLine(quiet: !lit || quiet).position(x: frame.midX, y: frame.midY).modifier(Hush())
+        }
+        if prefs.panoMode { PanoGuide(frame: frame) }
+        if let s = split {
+            SplitMarker(kind: .focus).position(s.focus)
+                .gesture(drag(frame) { p in split?.focus = p; if let d = points.devicePoint(for: p) { model.camera.setFocus(at: d) } })
+            SplitMarker(kind: .exposure).position(s.exposure)
+                .gesture(drag(frame) { p in split?.exposure = p; if let d = points.devicePoint(for: p) { model.camera.setExposure(at: d) } })
+        } else if let p = touch ?? spot {
+            let locked = model.camera.aeafLocked
+            FocusReticle(locked: locked)
+                .scaleEffect(touch != nil && !Motion.isReduced ? 1.22 : 1)
+                .opacity(touch != nil ? 0.7 : spotShown || locked ? 1 : 0)
+                .position(p)
+                .allowsHitTesting(false)
+        }
+    }
+
+    /// Along the top: focus, a word, the meter. Along the bottom: the other camera and the options.
+    private var instruments: some View {
+        VStack(spacing: 0) {
+            ZStack(alignment: .top) {
+                HStack(alignment: .top, spacing: Space.s) {
+                    if pointSet || split != nil || model.camera.aeafLocked { focusKey.transition(.opacity.combined(with: .scale(scale: 0.9))) }
+                    Spacer(minLength: 0)
+                    if model.prefs.showMeter { FinderMeter().allowsHitTesting(false).padding(.top, 8).padding(.trailing, 8) }
+                }
+                .animation(Motion.snap, value: pointSet)
+                FinderWord(standing: model.prefs.panoMode ? PanoGuide.word(model) : nil, meter: model.prefs.showMeter)
+            }
+            Spacer(minLength: 0)
+            FinderBar { openLook() }.padding(.bottom, 8)
+        }
+        .opacity(lit ? 1 : 0)
+    }
+
+    /// Focus was set by hand: says so, and undoes it.
+    private var focusKey: some View {
+        let locked = model.camera.aeafLocked
+        return Button {
+            if let busy = model.busyWord { finder.refuse(busy); return }
+            Feedback.selection()
+            backToAuto()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: locked ? "lock.fill" : "arrow.counterclockwise").contentTransition(.symbolEffect(.replace))
+                Text(locked ? "Locked" : "Auto").fixedSize()
+            }
+            .font(Theme.small)
+            .foregroundStyle(locked ? AnyShapeStyle(Theme.cocoa) : AnyShapeStyle(.primary))
+            .padding(.horizontal, 11).frame(minHeight: 30)
+            .floating(on: locked)
+            .padding(.leading, 8).padding(.top, 8).padding(.trailing, 6).padding(.bottom, 6)      // a bigger target than it looks
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.press)
+        .deckType()
+        .accessibilityLabel(locked ? "Focus and light are locked" : "Focus and light set by hand")
+        .accessibilityHint("Back to automatic")
+    }
+
+    // MARK: no picture
+
+    private enum Trouble { case off, failed }
+    private var trouble: Trouble? {
+        #if DEBUG
+        switch UserDefaults.standard.string(forKey: "finder") { case "off": return .off; case "failed": return .failed; default: break }
+        #endif
+        return model.camera.status == .unauthorized ? .off : model.camera.status == .failed ? .failed : nil
+    }
+    private var usable: Bool { trouble == nil }
+
+    @ViewBuilder private var noPicture: some View {
+        switch trouble {
+        case .off:
+            NoPicture(title: "The camera is off", text: "Allow Caramel to use it in Settings. Your roll is still here.",
+                      button: "Open Settings") {
+                if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+            }
+        case .failed:
+            NoPicture(title: "The camera didn't start", text: "Close other apps that use it, then try again.",
+                      button: "Try again") { Task { await model.camera.start() } }
+        case nil: EmptyView()
+        }
+    }
+
+    // MARK: coming up from black
+
+    private var running: Bool { model.camera.isSimulated || (model.camera.status == .running && model.camera.sessionRunning) }
+    private var hasPicture: Bool { running && !model.viewfinderCovered && !finder.turning }
+    /// It should be running and isn't: a call, or another app has the camera.
+    private var missing: Bool {
+        #if DEBUG
+        if UserDefaults.standard.string(forKey: "finder") == "paused" { return true }
+        #endif
+        return model.camera.status == .running && !model.camera.sessionRunning && !model.viewfinderCovered && model.isActive
+    }
+
+    private func comeUp() async {
+        if hasPicture {
+            try? await Task.sleep(for: .milliseconds(80))       // a camera's first pictures are often black or half exposed
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.38)) { lit = true }
+        } else if finder.turning {
+            withAnimation(.linear(duration: 0.10)) { lit = false }
+        } else {
+            // Under whatever is covering it: next time it comes up from black, not from an old picture.
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            lit = false
+        }
+    }
+
+    // MARK: focus
+
+    /// The reticle comes down where the finger was, holds, and fades. Locked, it stays.
+    private func land(at p: CGPoint) {
+        withAnimation(Motion.press) { touch = nil; spot = p; spotShown = true }
+        fading?.cancel()
+        fading = Task {
+            try? await Task.sleep(for: .seconds(1.3))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.35)) { spotShown = false }
+        }
+    }
+
+    /// Two markers either side of where the fingers landed: one focuses, the sun meters. Drag either.
+    private func splitPoints(at mid: CGPoint, in frame: CGRect) {
+        let x = min(max(mid.x, frame.minX + 92), frame.maxX - 92)
+        let y = min(max(mid.y, frame.minY + 100), frame.maxY - 100)
+        let f = CGPoint(x: x - 56, y: y), e = CGPoint(x: x + 56, y: y)
+        touch = nil; spot = nil
+        split = (f, e)
+        pointSet = true
+        if let d = points.devicePoint(for: f) { model.camera.setFocus(at: d) }
+        if let d = points.devicePoint(for: e) { model.camera.setExposure(at: d) }
+        Feedback.lift()
+        finder.say("Drag either one", for: 2.4)
+    }
+
+    private func backToAuto() {
+        withAnimation(Motion.snap) { forgetPoints(); model.camera.resetToAuto() }
+    }
+
+    private func forgetPoints() {
+        fading?.cancel()
+        touch = nil; spot = nil; spotShown = false; split = nil; pointSet = false
+    }
+
+    /// Dragging a split marker: follows the finger inside the picture, and re-aims as it moves (throttled by the drag's own rate), so the picture
+    /// responds while you drag.
+    private func drag(_ frame: CGRect, _ moved: @escaping (CGPoint) -> Void) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .named("viewfinder"))
+            .onChanged { g in
+                guard !model.captureBusy else { return }
+                moved(CGPoint(x: min(max(g.location.x, frame.minX + 24), frame.maxX - 24), y: min(max(g.location.y, frame.minY + 24), frame.maxY - 24)))
+            }
+            .onEnded { _ in Feedback.land() }
+    }
+
+    // MARK: lenses
+
+    private func pinched(_ state: UIGestureRecognizer.State, _ scale: CGFloat) {
+        let camera = model.camera, lenses = camera.lenses, zooms = lenses.map(\.zoomFactor)
+        guard let now = lenses.firstIndex(where: { $0.id == camera.selectedLens }) else { return }
+        switch state {
+        case .began:
+            touch = nil
+            if let busy = model.busyWord { finder.refuse(busy); return }
+            pinch = (now, false)
+        case .changed:
+            guard let start = pinch?.start else { return }
+            let next = LensPinch.step(zooms, from: start, now: now, scale: scale)
+            if next != now {
+                camera.select(lens: lenses[next])
+                Feedback.click(.whole)
+                finder.say("\(lenses[next].label)×")
+            }
+            let past = LensPinch.isPastEnd(zooms, from: start, scale: scale)
+            if past, pinch?.atEnd == false { Feedback.stop(); finder.say("\(lenses[next].label)×") }
+            pinch?.atEnd = past
+            if !Motion.isReduced, zooms.indices.contains(start) { swell = max(1, 1 + Motion.rubber(log(zooms[start] * scale / zooms[next]), limit: 0.07)) }
+        default:
+            pinch = nil
+            withAnimation(Motion.move) { swell = 1 }
+        }
+    }
+
+    // MARK: places
 
     /// Rect of the chosen aspect (portrait orientation) inside the 3:4 viewfinder.
     static func frameRect(in size: CGSize, aspect: AspectRatio) -> CGRect {
@@ -175,180 +383,58 @@ struct Viewfinder: View {
         if w / h > target { w = h * target } else { h = w / target }
         return CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h)
     }
-}
 
-private struct AspectMask: View {
-    let frame: CGRect
-    var body: some View {
-        GeometryReader { geo in
-            Path { p in
-                // Overshoot the edges: a fractional viewfinder width otherwise leaves the last pixel column only
-                // half covered, and the live preview shows through as a bright line. `.clipped()` trims the excess.
-                p.addRect(CGRect(origin: .zero, size: geo.size).insetBy(dx: -4, dy: -4))
-                p.addRect(frame)
-            }
-            .fill(Color.black.opacity(0.88), style: FillStyle(eoFill: true))
-            Rectangle().path(in: frame).stroke(Color.white.opacity(0.25), lineWidth: 1)
-        }
-        .allowsHitTesting(false)
+    /// Where the instruments go: on the film round the picture if there's room for them there, otherwise in the picture's corners.
+    static func room(in window: CGRect, frame: CGRect) -> CGRect {
+        frame.minY - window.minY >= 52 || frame.minX - window.minX >= 60 ? window : frame
+    }
+
+    /// Black film, a touch warm.
+    private static let film = Color(red: 0.030, green: 0.026, blue: 0.024)
+
+    private static func edgeName(_ prefs: Preferences) -> String {
+        prefs.film.displayName.uppercased()
     }
 }
 
-private struct GridLines: View {
-    let frame: CGRect
-    var body: some View {
-        Path { p in
-            for i in 1...2 {
-                let x = frame.minX + frame.width * CGFloat(i) / 3
-                let y = frame.minY + frame.height * CGFloat(i) / 3
-                p.move(to: CGPoint(x: x, y: frame.minY)); p.addLine(to: CGPoint(x: x, y: frame.maxY))
-                p.move(to: CGPoint(x: frame.minX, y: y)); p.addLine(to: CGPoint(x: frame.maxX, y: y))
-            }
-        }
-        .stroke(Color.white.opacity(0.28), lineWidth: 0.5)
-        .allowsHitTesting(false)
-    }
-}
-
-private struct LevelLine: View {
-    let tilt: Double
-    var body: some View {
-        let level = abs(tilt) < 1
-        HStack(spacing: 0) {
-            Rectangle().frame(width: 18, height: 1.5)
-            Spacer().frame(width: 10)
-            Rectangle().frame(width: 60, height: 1.5).rotationEffect(.degrees(level ? 0 : -tilt))
-            Spacer().frame(width: 10)
-            Rectangle().frame(width: 18, height: 1.5)
-        }
-        .foregroundStyle(level ? Theme.amber : Color.white.opacity(0.6))
-        .opacity(abs(tilt) > 20 ? 0 : 1)
-        .animation(.easeOut(duration: 0.1), value: level)
-        .allowsHitTesting(false)
-    }
-}
-
-extension Viewfinder {
-    /// Dragging a split marker: follows the finger inside the viewfinder, and re-aims as it moves (throttled by
-    /// the drag's own rate), so the picture responds while you drag.
-    fileprivate func drag(_ size: CGSize, _ moved: @escaping (CGPoint) -> Void) -> some Gesture {
-        DragGesture(minimumDistance: 0, coordinateSpace: .named("viewfinder"))
-            .onChanged { g in
-                guard !model.captureBusy else { return }
-                moved(CGPoint(x: min(max(g.location.x, 24), size.width - 24), y: min(max(g.location.y, 24), size.height - 24)))
-            }
-            .onEnded { _ in Feedback.selection() }
-    }
-}
-
-/// A split marker: square for focus, circle with a sun for exposure.
-private struct SplitMarker: View {
-    enum Kind { case focus, exposure }
-    let kind: Kind
-    var body: some View {
-        ZStack {
-            switch kind {
-            case .focus:
-                RoundedRectangle(cornerRadius: 3).stroke(Theme.amber, lineWidth: 1.5).frame(width: 60, height: 60)
-                Text("AF").font(Theme.mono(9, .bold)).foregroundStyle(Theme.amber).offset(y: -40)
-            case .exposure:
-                Circle().stroke(Color.yellow, lineWidth: 1.5).frame(width: 60, height: 60)
-                Image(systemName: "sun.max.fill").font(.system(size: 14, weight: .semibold)).foregroundStyle(Color.yellow)
-                Text("AE").font(Theme.mono(9, .bold)).foregroundStyle(Color.yellow).offset(y: -40)
-            }
-        }
-        .frame(width: 84, height: 84)           // a comfortable target to drag
-        .contentShape(Rectangle())
-        .shadow(color: .black.opacity(0.5), radius: 2)
-        .accessibilityLabel(kind == .focus ? "Focus point, drag to move" : "Exposure point, drag to move")
-    }
-}
-
-private struct FocusReticle: View {
-    @State private var scale = 1.4
-    var body: some View {
-        RoundedRectangle(cornerRadius: 3)
-            .stroke(Theme.amber, lineWidth: 1.2)
-            .frame(width: 64, height: 64)
-            .scaleEffect(scale)
-            .onAppear { withAnimation(.spring(duration: 0.3)) { scale = 1 } }
-    }
-}
-
-/// A match-needle light meter, like an old SLR's: the shutter and ISO in use, and a needle for how far the exposure
-/// is from what the meter reads as right. With a manual shutter the needle shows over or under exposure.
-struct MatchNeedle: View {
-    let meter: CameraController.Meter
-    let manual: Bool
-    let simulated: Bool
-
-    var body: some View {
-        let off = simulated || !meter.offset.isFinite ? 0 : Double(meter.offset)
-        let clamped = min(2, max(-2, off))
-        let good = abs(off) < 0.5
-        VStack(alignment: .trailing, spacing: 4) {
-            Text("\(Self.shutter(meter.shutter))  ISO \(meter.iso.isFinite ? String(Int(meter.iso.rounded())) : "—")")
-                .font(Theme.mono(10, .bold)).foregroundStyle(Theme.amber)
-            Canvas { ctx, size in
-                let mid = size.width / 2, step = size.width / 4.4
-                for i in -2...2 {
-                    let x = mid + CGFloat(i) * step
-                    var p = Path(); p.move(to: CGPoint(x: x, y: i == 0 ? 0 : 3)); p.addLine(to: CGPoint(x: x, y: 8))
-                    ctx.stroke(p, with: .color(.white.opacity(i == 0 ? 0.9 : 0.45)), lineWidth: i == 0 ? 1.5 : 1)
-                }
-                ctx.draw(Text("−").font(Theme.mono(9, .bold)).foregroundColor(.white.opacity(0.6)), at: CGPoint(x: 4, y: 14))
-                ctx.draw(Text("+").font(Theme.mono(9, .bold)).foregroundColor(.white.opacity(0.6)), at: CGPoint(x: size.width - 4, y: 14))
-                let nx = mid + CGFloat(clamped) * step
-                var n = Path(); n.move(to: CGPoint(x: nx - 4, y: 18)); n.addLine(to: CGPoint(x: nx + 4, y: 18)); n.addLine(to: CGPoint(x: nx, y: 10))
-                ctx.fill(n, with: .color(good ? Theme.amber : Color(red: 1, green: 0.35, blue: 0.25)))
-            }
-            .frame(width: 96, height: 20)
-        }
-        .padding(.horizontal, 8).padding(.vertical, 5)
-        .background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
-        .animation(.easeOut(duration: 0.25), value: meter)
-        .accessibilityLabel(manual && !good ? (off > 0 ? "Overexposed" : "Underexposed") : "Exposure \(Self.shutter(meter.shutter))")
-    }
-
-    static func shutter(_ s: Double) -> String {
-        // While the camera is paused (or just restarting) the exposure reads as not-a-number: show a dash, never
-        // convert it (Int(.nan) crashes).
-        guard s.isFinite, s > 0 else { return "—" }
-        if s >= 0.95 { return String(format: "%.0f\"", s.rounded()) }
-        return "1/\(Int((1 / max(s, 1e-4)).rounded()))"
-    }
-}
-
-/// Panorama help on the viewfinder: the last shot's right edge, faint, at the left so the next shot can overlap
-/// it, and how many shots are in.
-struct PanoGuide: View {
+/// The instruments step back while the self-timer or a long exposure is running.
+private struct Hush: ViewModifier {
     @Environment(AppModel.self) private var model
-    let frame: CGRect
+    func body(content: Content) -> some View {
+        let quiet = model.countdown != nil || model.exposing != nil
+        content.opacity(quiet ? 0 : 1).allowsHitTesting(!quiet).animation(Motion.fade, value: quiet)
+    }
+}
+
+/// The word under the top bar. `standing`: what's there when nothing else is said.
+private struct FinderWord: View {
+    @Environment(Finder.self) private var finder
+    let standing: String?
+    let meter: Bool
+    @Environment(\.dynamicTypeSize) private var type
 
     var body: some View {
-        let n = model.pano?.scenes.count ?? 0
         ZStack {
-            if let ghost = model.pano?.ghost {
-                // The right third of the last shot, laid over the left third of the view.
-                Image(uiImage: ghost).resizable().scaledToFill()
-                    .frame(width: frame.width, height: frame.height)
-                    .offset(x: -frame.width * 0.67)
-                    .frame(width: frame.width * 0.33, height: frame.height, alignment: .leading)
-                    .clipped()
-                    .opacity(0.45)
-                    .position(x: frame.minX + frame.width * 0.165, y: frame.midY)
-                Rectangle().fill(Theme.amber).frame(width: 2, height: frame.height)
-                    .position(x: frame.minX + frame.width * 0.33, y: frame.midY)
-            }
-            Text(n == 0 ? "PANO · FIRST SHOT LOCKS EXPOSURE" : "PANO \(n)/\(Panorama.maxFrames) · TURN RIGHT, LINE UP THE EDGE")
-                .font(Theme.mono(10, .bold)).foregroundStyle(Theme.amber)
-                .padding(.horizontal, 8).padding(.vertical, 4)
-                .background(.black.opacity(0.6), in: Capsule())
-                .position(x: frame.midX, y: frame.minY + 56)
-            if model.pano?.capturing == true {
-                ProgressView().tint(Theme.amber).position(x: frame.midX, y: frame.midY)
+            if let text = finder.word ?? standing {
+                // Between the focus key and the meter if it's short enough, otherwise under them.
+                ViewThatFits(in: .horizontal) {
+                    pill(text).padding(.horizontal, !meter ? 8 : type > .large ? 150 : 120).padding(.top, 8)
+                    pill(text).padding(.top, type > .large ? 70 : 60)
+                }
+                .transition(.opacity.combined(with: .offset(y: Motion.isReduced ? 0 : -8)))
             }
         }
+        .modifier(Shake(times: CGFloat(finder.refusals)))
         .allowsHitTesting(false)
+        .deckType()
+        .accessibilityHidden(finder.word != nil)          // the control that was changed says it
+    }
+
+    private func pill(_ text: String) -> some View {
+        Text(text).font(Theme.value).foregroundStyle(Theme.label)
+            .lineLimit(1).fixedSize()
+            .contentTransition(.opacity)
+            .padding(.horizontal, 11).frame(minHeight: 28)
+            .background(Theme.smoked, in: Capsule())
     }
 }

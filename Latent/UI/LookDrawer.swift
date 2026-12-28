@@ -1,322 +1,384 @@
 import SwiftUI
 
-// MARK: - Shared controls
+// MARK: - Options
 
-/// A toggle-like pill used across the look controls.
-struct LookChip: View {
-    let title: String
-    let on: Bool
-    var action: () -> Void
-
-    var body: some View {
-        Button {
-            Feedback.selection(); action()
-        } label: {
-            Text(title)
-                .font(Theme.mono(11, .bold))
-                .lineLimit(1).fixedSize()
-                .foregroundStyle(on ? Theme.amber : Theme.label)
-                .padding(.horizontal, 10).padding(.vertical, 8)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Theme.panel))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(on ? Theme.amber : .clear, lineWidth: 1.2))
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-/// A labelled slider row: name on the left, current value on the right.
-struct LookSlider: View {
-    let title: String
-    @Binding var value: Double
-    let range: ClosedRange<Double>
-    var step: Double = 0.05
-    let label: (Double) -> String
-    var onRelease: () -> Void = {}
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Text(title).font(Theme.mono(10, .bold)).foregroundStyle(Theme.dim).frame(width: 58, alignment: .leading)
-            Slider(value: $value, in: range, step: step) { editing in if !editing { onRelease() } }
-            Text(label(value)).font(Theme.mono(11, .semibold)).foregroundStyle(Theme.amber)
-                .frame(width: 58, alignment: .trailing)
-        }
-    }
-}
-
-enum LookLabels {
-    static func grain(_ v: Double) -> String {
-        switch v {
-        case 0: "OFF"
-        case ..<0.75: "FINE"
-        case ..<1.25: "NORMAL"
-        case ..<1.75: "HEAVY"
-        default: "PUSHED"
-        }
-    }
-
-    static func flare(_ v: Double) -> String {
-        switch v {
-        case ..<0.05: "OFF"
-        case ..<0.45: "FAINT"
-        case ..<0.85: "SUBTLE"
-        case ..<1.15: "NORMAL"
-        default: "STRONG"
-        }
-    }
-
-    static func percent(_ v: Double) -> String { "\(Int((v * 100).rounded()))%" }
-}
-
-// MARK: - Look drawer
-
-/// Everything that shapes how the next photos come out, in one thumb-height sheet on the camera.
-/// Opened with LOOK on the viewfinder, by tapping an active-look chip, or by swiping up on the stocks.
+/// The camera's one page of options: a print of the newest photo with the settings as they are, and everything that can be set for the next ones.
+/// Opened with the button in the corner of the viewfinder. Pulled up, the print grows.
 struct LookDrawer: View {
+    var openSettings: () -> Void = {}
     @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var live = LookPrint()
+    /// What Reset changed, and to what: it can be undone for as long as nothing has been changed since.
+    @State private var undoing: (before: LookSettings, after: LookSettings)?
 
     var body: some View {
-        @Bindable var prefs = model.prefs
-        let stock = prefs.isRandom ? nil : FilmStock.with(id: prefs.selectedStockID)
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("LOOK").font(Theme.mono(15, .bold)).foregroundStyle(Theme.amber)
-                    Text("for the next photos").font(Theme.mono(11)).foregroundStyle(Theme.dim)
-                    Spacer()
-                    Button("RESET") { reset() }
-                        .font(Theme.mono(11, .bold)).foregroundStyle(isDefault ? Theme.dim : Theme.label)
-                        .disabled(isDefault)
-                }
-
-                if model.captureBusy {
-                    Text(model.exposing != nil ? "Exposing: capture settings unlock when it's done." : "Panorama in progress: capture settings unlock after DONE or CANCEL.")
-                        .font(.caption).foregroundStyle(Theme.amber)
-                }
-                group("MODE", note: prefs.panoMode ? "PANO: take 2–5 shots turning on the spot, each overlapping the last by about a third, then tap DONE. Exposure locks after the first shot." : nil) {
-                    chips {
-                        LookChip(title: "PHOTO", on: !prefs.panoMode) { setPano(false) }
-                        LookChip(title: "PANO", on: prefs.panoMode) { setPano(true) }
-                    }
-                }
-                .disabled(model.captureBusy).opacity(model.captureBusy ? 0.45 : 1)
-
-                group("RAW", note: prefs.zeroProcess
-                      ? "ZERO: one frame straight off the sensor, no Apple processing. Real sensor grain, softer and truer; 12MP, noisier in low light, highlights clip sooner."
-                      : "48MP uses the 1× camera: about 75 MB a photo and slower to develop. ZERO skips Apple's processing entirely.") {
-                    chips {
-                        LookChip(title: "12MP", on: !prefs.highResolution && !prefs.zeroProcess) { setCapture(highRes: false, zero: false) }
-                        LookChip(title: "48MP", on: prefs.highResolution && !prefs.zeroProcess) { setCapture(highRes: true, zero: false) }
-                        LookChip(title: "ZERO", on: prefs.zeroProcess) { setCapture(highRes: false, zero: true) }
-                    }
-                }
-                .disabled(model.captureBusy).opacity(model.captureBusy ? 0.45 : 1)
-
-                group("FILM") {
-                    if let stock {
-                        LookSlider(title: "STRENGTH", value: Binding(get: { prefs.strength(for: stock) },
-                                                                    set: { prefs.stockStrength[stock.id] = $0 }),
-                                   range: 0...1, label: LookLabels.percent)
-                        Text("How strongly \(stock.displayName) is applied.").font(.caption2).foregroundStyle(Theme.dim)
-                    }
-                    LookSlider(title: "GRAIN", value: $prefs.grainAmount, range: 0...2, step: 0.25, label: LookLabels.grain)
-                    LookSlider(title: "FLARE", value: $prefs.flareAmount, range: 0...1.5, step: 0.1, label: LookLabels.flare)
-                    chips {
-                        LookChip(title: "VINTAGE", on: !prefs.crisp) { prefs.crisp = false }
-                        LookChip(title: "CRISP", on: prefs.crisp) { prefs.crisp = true }
-                    }
-                    chips {
-                        LookChip(title: prefs.halation ? "HALATION ✓" : "HALATION", on: prefs.halation) { prefs.halation.toggle() }
-                        LookChip(title: prefs.dust ? "DUST ✓" : "DUST", on: prefs.dust) { prefs.dust.toggle() }
-                        LookChip(title: prefs.dateStamp ? "DATE ✓" : "DATE", on: prefs.dateStamp) { prefs.dateStamp.toggle() }
-                    }
-                }
-
-                group("SHUTTER", note: prefs.shutter > 1
-                      ? "Over 1 s, Latent stacks frames for the whole time. Prop the phone up or hold very still, and use the self-timer. TRAILS keeps moving lights as solid lines."
-                      : prefs.shutter > 0 ? "A slow shutter blurs motion. In bright light it can only go so dark: watch the meter needle." : nil) {
-                    chips {
-                        ForEach(LongExposure.choices, id: \.self) { s in
-                            LookChip(title: LongExposure.label(s), on: prefs.shutter == s) {
-                                prefs.shutter = s
-                                model.camera.setSlowShutter(s)
-                            }
-                        }
-                    }
-                    if prefs.shutter > 1 {
-                        chips {
-                            LookChip(title: prefs.trails ? "TRAILS ✓" : "TRAILS", on: prefs.trails) { prefs.trails.toggle() }
-                        }
-                    }
-                }
-                .disabled(model.captureBusy).opacity(model.captureBusy ? 0.45 : 1)
-
-                group("LAB", note: "Expired film fogs the blacks, fades the colour and shifts it a different way each frame. The scanner is the lab's: Frontier is punchy and warm, Noritsu flatter and truer.") {
-                    LookSlider(title: "EXPIRED", value: $prefs.expired, range: 0...1, step: 0.05, label: { $0 < 0.01 ? "FRESH" : LookLabels.percent($0) })
-                    chips {
-                        LookChip(title: "PLAIN SCAN", on: prefs.scanner == nil) { prefs.scanner = nil }
-                        ForEach(ScannerLook.allCases) { s in
-                            LookChip(title: s.label.uppercased(), on: prefs.scanner == s) { prefs.scanner = s }
-                        }
-                    }
-                }
-
-                group("LIGHT LEAKS") {
-                    chips {
-                        LookChip(title: "OFF", on: prefs.lightLeak == 0) { prefs.lightLeak = 0 }
-                        LookChip(title: "SUBTLE", on: prefs.lightLeak > 0 && prefs.lightLeak < 0.75) { prefs.lightLeak = 0.5 }
-                        LookChip(title: "STRONG", on: prefs.lightLeak >= 0.75) { prefs.lightLeak = 1 }
-                    }
-                }
-
-                group("BORDER") {
-                    chips {
-                        ForEach(FrameStyle.allCases) { f in
-                            LookChip(title: f == .none ? "NONE" : f.label.uppercased(), on: prefs.frameStyle == f) { prefs.frameStyle = f }
-                        }
-                    }
-                }
-
-                group("PORTRAIT LENS", note: model.portrait ? nil : "Used when Portrait (the person icon) is on.") {
-                    chips {
-                        ForEach(PortraitLens.allCases) { l in
-                            LookChip(title: l.label.uppercased(), on: prefs.portraitLens == l) { prefs.portraitLens = l }
-                        }
-                    }
-                    LookSlider(title: "BLUR", value: $prefs.blurAmount, range: 0.1...1, label: LookLabels.percent)
-                }
-
-                Text("To change a photo you've already taken, open it in the roll.")
-                    .font(.caption).foregroundStyle(Theme.dim)
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 22)
-            .padding(.bottom, 30)
+        let now = LookSettings(model), plain = now.reset(keepingCamera: model.captureBusy)
+        VStack(spacing: 0) {
+            PrintTable(live: live, canReset: plain != now, canUndo: undoing?.after == now, reset: { reset(now, to: plain) }, undo: undo)
+                .padding(.top, Space.xl).padding(.bottom, Space.m)
+                .padding(.horizontal, Space.edge)
+                .frame(minHeight: 150, maxHeight: .infinity)
+            CameraOptions(now: now, openSettings: openSettings) { dismiss() }
+                .layoutPriority(1)
         }
-        .scrollIndicators(.hidden)
-        .presentationDetents([.medium, .large])
+        .padding(.bottom, Space.xl)
+        .ignoresSafeArea(.container, edges: .bottom)
+        .onChange(of: now) { if undoing?.after != now { undoing = nil } }
+        .onDisappear { live.stop() }
+        .presentationDetents([.custom(LookHeight.self), .large])
         .presentationDragIndicator(.visible)
+        // Not glass: its small words have to be read, and the print judged, over any scene.
         .presentationBackground(Theme.body)
-        .presentationCornerRadius(22)
+        .presentationCornerRadius(Radius.sheet)
         .preferredColorScheme(.dark)
     }
 
-    private func group<Content: View>(_ title: String, note: String? = nil, @ViewBuilder _ content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(title).font(Theme.mono(10, .bold)).foregroundStyle(Theme.dim)
-            content()
-            if let note { Text(note).font(.caption2).foregroundStyle(Theme.dim) }
+    private func reset(_ now: LookSettings, to plain: LookSettings) {
+        Feedback.click(.rest)
+        withAnimation(Motion.snap) {
+            plain.set(model)
+            undoing = (now, plain)
         }
+        UIAccessibility.post(notification: .announcement, argument: "Back to normal")
     }
 
-    private func chips<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) { HStack(spacing: 8) { content() } }
-    }
-
-    private func setHighResolution(_ on: Bool) {
-        guard model.prefs.highResolution != on else { return }
-        model.prefs.highResolution = on
-        model.camera.setHighResolution(on)
-    }
-
-    private func setPano(_ on: Bool) {
-        guard model.prefs.panoMode != on else { return }
-        if on, model.portrait { model.togglePortrait() }          // a panorama is a plain capture
-        if !on { model.cancelPanorama() }
-        model.prefs.panoMode = on
-    }
-
-    /// 12MP, 48MP and ZERO are one choice: ZERO (single-frame Bayer RAW) is always 12MP.
-    private func setCapture(highRes: Bool, zero: Bool) {
-        if model.prefs.zeroProcess != zero {
-            model.prefs.zeroProcess = zero
-            model.camera.setZero(zero)
-        }
-        setHighResolution(highRes)
-    }
-
-    private var isDefault: Bool { ActiveLook.items(model).isEmpty }
-
-    private func reset() {
-        let p = model.prefs
-        p.grainAmount = 1; p.flareAmount = 0.6; p.halation = true; p.dust = false; p.dateStamp = false
-        if p.panoMode { model.cancelPanorama(); p.panoMode = false }
-        p.lightLeak = 0; p.frameStyle = .none; p.blurAmount = 0.6; p.expired = 0; p.scanner = nil; p.crisp = false
-        if !p.isRandom { p.stockStrength[p.selectedStockID] = nil }
-        if p.highResolution || p.zeroProcess { setCapture(highRes: false, zero: false) }
-        if p.shutter > 0 { p.shutter = 0; model.camera.setSlowShutter(0) }
+    private func undo() {
+        guard let before = undoing?.before else { return }
+        Feedback.click(.rest)
+        withAnimation(Motion.snap) { before.set(model); undoing = nil }
     }
 }
 
-// MARK: - Active look
-
-/// What's set differently from a plain photo, as short labels for the viewfinder.
-@MainActor
-enum ActiveLook {
-    static func items(_ model: AppModel) -> [String] {
-        let p = model.prefs
-        var out: [String] = []
-        if p.panoMode { out.append("PANO") }
-        if model.portrait { out.append("PORTRAIT · \(p.portraitLens.label.uppercased())") }
-        if !p.isRandom, let s = FilmStock.with(id: p.selectedStockID), p.strength(for: s) < 0.995 {
-            out.append("STRENGTH \(LookLabels.percent(p.strength(for: s)))")
-        }
-        if p.grainAmount != 1 { out.append(p.grainAmount == 0 ? "NO GRAIN" : "\(LookLabels.grain(p.grainAmount)) GRAIN") }
-        if !p.halation { out.append("NO HALATION") }
-        if p.flareAmount < 0.05 { out.append("NO FLARE") } else if p.flareAmount < 0.45 || p.flareAmount >= 0.85 {
-            out.append("\(LookLabels.flare(p.flareAmount)) FLARE")
-        }
-        if p.lightLeak > 0 { out.append(p.lightLeak < 0.75 ? "LEAKS" : "STRONG LEAKS") }
-        if p.dust { out.append("DUST") }
-        if p.crisp { out.append("CRISP") }
-        if p.expired > 0.01 { out.append("EXPIRED \(LookLabels.percent(p.expired))") }
-        if let s = p.scanner { out.append(s.label.uppercased()) }
-        switch p.frameStyle {
-        case .none: break
-        case .film: out.append("35MM")
-        case .white, .black: out.append("\(p.frameStyle.label.uppercased()) BORDER")
-        }
-        if p.dateStamp { out.append("DATE") }
-        if !model.portrait, p.shutter > 0 { out.append(LongExposure.label(p.shutter) + (p.shutter > 1 && p.trails ? " TRAILS" : "")) }
-        // Portrait captures normally: don't claim ZERO or 48MP while it's on.
-        if !model.portrait { if p.zeroProcess { out.append("ZERO") } else if p.highResolution { out.append("48MP") } }
-        return out
+/// About half the screen, and enough for the options and a print on a small one.
+private struct LookHeight: CustomPresentationDetent {
+    static func height(in context: Context) -> CGFloat? {
+        #if DEBUG
+        if UserDefaults.standard.bool(forKey: "lookTall") { return context.maxDetentValue }
+        #endif
+        return context.dynamicTypeSize.isAccessibilitySize ? context.maxDetentValue : min(context.maxDetentValue, max(context.maxDetentValue * 0.5, 584))
     }
 }
 
-/// The row along the bottom of the viewfinder: what's on, and the LOOK button that opens the drawer.
-struct ActiveLookBar: View {
+// MARK: - The print
+
+/// The print with what it is beside it, or under it when there's room. Hold it to see the photo without the film.
+private struct PrintTable: View {
     @Environment(AppModel.self) private var model
+    let live: LookPrint
+    let canReset: Bool, canUndo: Bool
+    let reset: () -> Void, undo: () -> Void
+
+    @State private var pressed = false
+    @State private var holding = false
+    @State private var thumbnail: UIImage?
+    @AppStorage("lookPrintHeld") private var heldOnce = false
+    @Environment(\.dynamicTypeSize) private var type
+
+    var body: some View {
+        let subject = subject, film = model.prefs.film
+        GeometryReader { geo in
+            let tall = geo.size.height > 320
+            let layout = tall ? AnyLayout(VStackLayout(spacing: Space.l)) : AnyLayout(HStackLayout(spacing: Space.l))
+            layout {
+                print
+                    .frame(maxWidth: tall ? .infinity : geo.size.width * 0.6, maxHeight: .infinity, alignment: tall ? .center : .leading)
+                    .fixedSize(horizontal: !tall, vertical: false)
+                let words = tall ? AnyLayout(HStackLayout(alignment: .center)) : AnyLayout(VStackLayout(alignment: .leading, spacing: Space.xs))
+                words {
+                    VStack(alignment: .leading, spacing: Space.xs) {
+                        Text(holding ? "No film" : "Options")
+                            .font(Theme.title).foregroundStyle(Theme.label).lineLimit(2).minimumScaleFactor(0.7)
+                        // With the largest text there's only room for it on the page.
+                        if !type.isAccessibilitySize || holding || live.failed {
+                            Text(caption(subject, film)).font(Theme.note).foregroundStyle(Theme.soft)
+                                .lineLimit(tall ? 3 : 5).minimumScaleFactor(0.6)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    ZStack(alignment: .bottomLeading) {
+                        if !heldOnce, !canReset, !canUndo, live.plain != nil, !type.isAccessibilitySize {
+                            Label("Hold the photo to see it without the film", systemImage: "hand.tap")
+                                .font(Theme.note).foregroundStyle(Theme.soft).fixedSize(horizontal: false, vertical: true).transition(.opacity)
+                        }
+                        resetButton
+                    }
+                    .animation(Motion.fade, value: live.plain == nil)
+                }
+                .frame(maxWidth: .infinity, maxHeight: tall ? nil : .infinity, alignment: .leading)
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .animation(Motion.snap, value: tall)
+        }
+        .onChange(of: asked(subject, film), initial: true) { _, asked in
+            live.show(.init(photo: subject, film: film, options: asked.options))
+        }
+        .task(id: subject?.id) {
+            guard let subject else { thumbnail = nil; return }
+            thumbnail = await model.roll.thumbnail(for: subject, maxPixel: 400)
+        }
+    }
+
+    private var print: some View {
+        let image = holding ? live.plain ?? live.image : live.image ?? thumbnail
+        return ZStack {
+            if let image {
+                Image(uiImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
+                    .contentTransition(.opacity)
+                    .animation(holding ? nil : Motion.fade, value: ObjectIdentifier(image))
+            } else {
+                Theme.panel.aspectRatio(1.5, contentMode: .fit)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 3))
+        .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(.white.opacity(0.14), lineWidth: 0.5))
+        .overlay(alignment: .bottomTrailing) {
+            if live.slow {
+                ProgressView().controlSize(.small).tint(.white).padding(6).background(.black.opacity(0.55), in: Circle()).padding(6).transition(.opacity)
+            }
+        }
+        .animation(Motion.fade, value: live.slow)
+        .shadow(color: .black.opacity(0.6), radius: 10, y: 5)
+        .scaleEffect(pressed && !Motion.isReduced ? 0.985 : 1)
+        .animation(Motion.press, value: pressed)
+        // It gives at once. The film goes a moment later, so that pulling the drawer by the photo doesn't make it flash.
+        .onLongPressGesture(minimumDuration: .infinity, maximumDistance: 14, perform: {}, onPressingChanged: { pressed = $0 })
+        .task(id: pressed) {
+            if pressed {
+                try? await Task.sleep(for: .milliseconds(110))
+                guard !Task.isCancelled, live.plain != nil else { return }
+                holding = true; Feedback.lift()
+            } else if holding {
+                holding = false; heldOnce = true; Feedback.land()
+            }
+        }
+        .accessibilityElement()
+        .accessibilityAddTraits(.isImage)
+        .accessibilityLabel(holding ? "Your photo without the film" : "Your photo with these settings")
+        .accessibilityAction(named: holding ? "Show it with the film" : "Show it without the film") { holding.toggle() }
+    }
+
+    private var resetButton: some View {
+        Button { canUndo ? undo() : reset() } label: {
+            HStack(spacing: 6) {
+                Image(systemName: canUndo ? "arrow.uturn.backward" : "arrow.counterclockwise").font(Theme.small)
+                Text(canUndo ? "Undo" : "Reset").font(Theme.button)
+            }
+            .foregroundStyle(canUndo ? Theme.caramel : Theme.label)
+            .contentTransition(.opacity)
+            .padding(.horizontal, 14).frame(minHeight: 36)
+            .background { LookPiece() }
+            .fingertip()
+        }
+        .buttonStyle(.press)
+        .opacity(canReset || canUndo ? 1 : 0)
+        .disabled(!canReset && !canUndo)
+        .animation(Motion.fade, value: canReset || canUndo)
+        .accessibilityHint(canUndo ? "Brings back the settings from before the reset" : "Puts every option back to normal")
+    }
+
+    /// The newest photo that still has its negative.
+    private var subject: RollItem? {
+        let recent = model.roll.items.lazy.filter(\.hasNegative).prefix(60)
+        #if DEBUG
+        let back = UserDefaults.standard.integer(forKey: "lookBack")                // "-lookBack 3": an older photo; -1: none
+        if back != 0 { return back < 0 ? nil : recent.dropFirst(back).first }
+        #endif
+        return recent.first
+    }
+
+    private func caption(_ subject: RollItem?, _ film: FilmStock) -> String {
+        if holding { return "Let go to bring it back." }
+        if live.failed { return "This photo couldn't be printed." }
+        if subject == nil { return "For your next photos. Shown on a test picture until you've taken one." }
+        return "For your next photos. Shown on your last one, on \(film.displayName)."
+    }
+
+    /// What the print depends on.
+    private struct Asked: Equatable {
+        let options: DevelopOptions, key: String
+        static func == (a: Self, b: Self) -> Bool { a.key == b.key }
+    }
+    private func asked(_ subject: RollItem?, _ film: FilmStock) -> Asked {
+        let now = LookSettings(model)
+        let options = LookPrint.options(model.currentOptions(for: film), for: subject.map(model.roll.recipe), film: film)
+        return Asked(options: options, key: "\(subject?.id ?? "")|\(film.id)|\(model.prefs.aspect.rawValue)|\(now)")
+    }
+}
+
+// MARK: - What can be set
+
+/// How the photo comes out next to the print; how it's taken below that, by the thumb.
+private struct CameraOptions: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dynamicTypeSize) private var type
+    let now: LookSettings
+    let openSettings: () -> Void
+    let close: () -> Void
+    @State private var refusals = 0
+
+    var body: some View {
+        // Scrolls only if it must, so that the controls answer at once when it needn't.
+        ViewThatFits(in: .vertical) {
+            rows
+            ScrollView { rows }.scrollIndicators(.hidden)
+        }
+    }
+
+    private var rows: some View {
+        @Bindable var prefs = model.prefs
+        return VStack(alignment: .leading, spacing: 0) {
+            if type.isAccessibilitySize {
+                Text("For your next photos.").font(Theme.note).foregroundStyle(Theme.soft).padding(.bottom, Space.s)
+            }
+            LookSlider(title: "Grain", value: $prefs.grainAmount, range: 0...2, step: 0.25, neutral: LookSettings.plain.grain, label: LookLabels.grain)
+            LookSlider(title: "Flare", value: $prefs.flareAmount, range: 0...1.5, step: 0.1, neutral: LookSettings.plain.flare, label: LookLabels.flare)
+            LookChoice(title: "Shape", options: AspectRatio.allCases.map { ($0, $0.label) }, chosen: prefs.aspect) { shape in withAnimation(Motion.move) { prefs.aspect = shape } }
+                .disabled(now.mode == .pano)
+            Group {
+                LookChoice(title: "Timer", options: [(0, "Off"), (3, "3 s"), (10, "10 s")], chosen: now.timer) { model.timerSeconds = $0 }
+                LookChoice(title: "Flash", options: [(.off, "Off"), (.auto, "Auto"), (.on, "On")], chosen: hasFlash ? now.flash : .off) { model.flash = $0 }
+                    .disabled(!hasFlash || now.mode == .pano)
+                LookChoice(title: "Take", options: [(.photo, "Photo"), (.pano, "Panorama")], chosen: now.mode) { mode in
+                    LookSettings.use(mode, model)
+                    // The rest of a panorama happens in the viewfinder.
+                    if mode == .pano { Task { try? await Task.sleep(for: .milliseconds(260)); close() } }
+                }
+            }
+            .disabled(model.captureBusy)
+            .overlay {
+                // A dead control says why.
+                if model.captureBusy {
+                    Color.clear.contentShape(Rectangle()).onTapGesture {
+                        Feedback.refused()
+                        withAnimation(Motion.isReduced ? nil : .linear(duration: 0.35)) { refusals += 1 }
+                        UIAccessibility.post(notification: .announcement, argument: Self.locked)
+                    }
+                    .accessibilityHidden(true)
+                }
+            }
+            note
+            settings
+        }
+        .padding(.horizontal, Space.edge)
+    }
+
+    /// What's set once and left alone is behind this.
+    private var settings: some View {
+        Button { Feedback.selection(); openSettings() } label: {
+            HStack(spacing: Space.s) {
+                LookName(title: "Settings")
+                Spacer()
+                Image(systemName: "chevron.right").font(.system(.footnote, weight: .semibold)).foregroundStyle(Theme.dim).accessibilityHidden(true)
+            }
+            .frame(minHeight: Space.target).contentShape(Rectangle())
+        }
+        .buttonStyle(.press(0.98))
+        .accessibilityLabel("Settings")
+        .overlay(alignment: .top) { Theme.line.frame(height: 1) }
+        .padding(.top, Space.xs)
+        .disabled(model.captureBusy)
+    }
+
+    private var hasFlash: Bool { model.canFlash }
+    private static let locked = "Locked until the panorama is done."
+
+    /// One line at most: why something here can't be used.
+    @ViewBuilder private var note: some View {
+        if model.captureBusy {
+            Label(Self.locked, systemImage: "lock.fill").font(Theme.note).foregroundStyle(Theme.caramel)
+                .padding(.top, Space.xs)
+                .modifier(Shake(times: CGFloat(refusals)))
+        } else if !hasFlash {
+            Text("This camera has no flash.").font(Theme.note).foregroundStyle(Theme.soft).padding(.top, Space.xs)
+        }
+    }
+}
+
+extension AppModel {
+    /// What has to finish before the camera can be changed, for the finder; nil when nothing does.
+    var busyWord: String? { exposing != nil ? "Wait for the exposure" : pano != nil ? "Finish the panorama first" : nil }
+    var canFlash: Bool { camera.hasFlash || (camera.isSimulated && camera.position == .back) }
+}
+
+// MARK: - On the viewfinder
+
+/// Along the bottom of the viewfinder, where the thumb is: the other camera on the left, the options on the right, and between them what's switched on.
+struct FinderBar: View {
+    @Environment(AppModel.self) private var model
+    @Environment(Finder.self) private var finder
     var open: () -> Void
 
     var body: some View {
-        let items = ActiveLook.items(model)
-        HStack(spacing: 6) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(items, id: \.self) { label in
-                        Text(label)
-                            .font(Theme.mono(10, .bold)).foregroundStyle(Theme.amber)
-                            .lineLimit(1).fixedSize()
-                            .padding(.horizontal, 8).padding(.vertical, 5)
-                            .background(.black.opacity(0.6), in: Capsule())
-                    }
-                }
-                .padding(.leading, 10)
+        let on = LookSettings(model).said.filter { $0.setting != .flash || model.canFlash }
+        HStack(spacing: 0) {
+            FinderKey(icon: "arrow.triangle.2.circlepath.camera", able: model.camera.hasFrontCamera && !model.captureBusy) {
+                if let busy = model.busyWord { finder.refuse(busy); return }
+                guard model.camera.hasFrontCamera else { finder.refuse("The camera isn't ready"); return }
+                finder.flip(model.camera)
             }
-            .onTapGesture { open() }
-            Button(action: open) {
-                HStack(spacing: 5) {
-                    Image(systemName: "slider.horizontal.3").font(.system(size: 12, weight: .bold))
-                    Text("LOOK").font(Theme.mono(11, .bold))
-                }
-                .foregroundStyle(.black)
-                .padding(.horizontal, 11).padding(.vertical, 7)
-                .background(Theme.amber, in: Capsule())
+            .accessibilityLabel("Switch camera")
+            .accessibilityValue(model.camera.position == .front ? "Front" : "Back")
+            // In the middle while there's room; more than fit can be pushed along.
+            ViewThatFits(in: .horizontal) {
+                tags(on)
+                ScrollView(.horizontal, showsIndicators: false) { tags(on) }.scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             }
-            .buttonStyle(.plain)
-            .padding(.trailing, 10)
-            .accessibilityLabel("Look settings")
+            .frame(maxWidth: .infinity)
+            FinderKey(icon: "slider.horizontal.3") { Feedback.selection(); open() }
+                .accessibilityLabel("Options")
+                .accessibilityHint("Grain, flare, shape, timer, flash, panorama and settings")
         }
-        .animation(.snappy, value: items)
+        .padding(.horizontal, 8)
+        .deckType()
+        .animation(Motion.snap, value: on.map(\.words))
+    }
+
+    private func tags(_ on: [(setting: LookSetting, words: String)]) -> some View {
+        GlassGroup {
+            HStack(spacing: Space.s) {
+                ForEach(on, id: \.setting) { item in
+                    Button {
+                        if let busy = model.busyWord { finder.refuse(busy); return }
+                        Feedback.selection()
+                        LookSettings.turnOff(item.setting, model)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(item.words).font(Theme.button).lineLimit(1).fixedSize().contentTransition(.opacity)
+                            // Not while a panorama runs: Cancel, below, is what ends that.
+                            if !model.captureBusy { Image(systemName: "xmark").font(.system(size: 9, weight: .black)).opacity(0.7) }
+                        }
+                        .foregroundStyle(Theme.cocoa)
+                        .padding(.horizontal, 12).frame(height: 32)
+                        .floating(on: true)
+                        .fingertip()
+                    }
+                    .buttonStyle(.press)
+                    .accessibilityLabel(LookSettings.spoken(item.setting, item.words))
+                    .accessibilityHint("Turns it off")
+                    .transition(.scale(scale: 0.8).combined(with: .opacity))
+                }
+            }
+            .padding(.horizontal, Space.xs)
+        }
+    }
+}
+
+/// A round piece of glass with a symbol, for the corners of the viewfinder.
+private struct FinderKey: View {
+    @Environment(AppModel.self) private var model
+    let icon: String
+    var able = true
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: icon).font(.system(.body, weight: .medium)).foregroundStyle(.primary).opacity(able ? 1 : 0.45)
+                .upright(model.orientation.angle)
+                .frame(width: 42, height: 42)
+                .floating(in: Circle())
+                .fingertip()
+        }
+        .buttonStyle(.press)
     }
 }

@@ -1,96 +1,135 @@
-import AVFoundation
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
-/// Haptics and the optional film-advance sound. (iOS plays its own shutter sound for every capture.)
+/// What the camera feels and sounds like. Each moment has one feel, and each feel means one thing: `Feel` has what they're made of.
 @MainActor
 enum Feedback {
+    /// One click of a dial: a third of a stop, a whole one, or its resting place.
+    enum Click { case third, whole, rest }
     static var hapticsOn: Bool { UserDefaults.standard.object(forKey: "haptics") as? Bool ?? true }
     static var advanceSoundOn: Bool { UserDefaults.standard.bool(forKey: "advanceSound") }
 
-    static func shutter() {
-        if hapticsOn { UIImpactFeedbackGenerator(style: .rigid).impactOccurred() }
-        if advanceSoundOn { FilmAdvanceSound.shared.play() }
+    private static var gate = ClickGate()
+    /// Light is falling on the sensor until about then: nothing shakes the phone that a finger didn't ask for.
+    private static var openUntil = 0.0
+    /// The photo is being taken from the watch: the phone stands somewhere by itself, where a knock is only a shake.
+    private static var handsOffUntil = 0.0
+    private static var started = false
+
+    /// Once, at launch: from here on, everything is awake by the time a finger that has landed needs it.
+    static func start() {
+        CameraSound.configureSession()                      // never interrupt music or podcasts
+        guard !started else { return }
+        started = true
+        let center = NotificationCenter.default
+        center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in MainActor.assumeIsolated { wake() } }
+        center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
+            Haptics.shared.sleep(); CameraSound.shared.sleep()
+        }
+        center.addObserver(forName: UIWindow.didBecomeVisibleNotification, object: nil, queue: .main) { note in
+            MainActor.assumeIsolated { (note.object as? UIWindow).map(watch) }
+        }
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).forEach(watch)
+        wake()
     }
 
-    /// A short ratchet of ticks, like winding to the next frame.
+    static func handsOff() { handsOffUntil = CACurrentMediaTime() + 30 }
+
+    /// A finger is on the phone.
+    fileprivate static func touched() { handsOffUntil = 0; wake() }
+
+    static func wake() {
+        if hapticsOn { Haptics.shared.wake() }
+        if advanceSoundOn { CameraSound.shared.wake() }
+    }
+
+    private static func watch(_ window: UIWindow) {
+        guard window.windowLevel == .normal, window.gestureRecognizers?.contains(where: { $0 is FingerLanding }) != true else { return }
+        window.addGestureRecognizer(FingerLanding())
+    }
+
+    // MARK: the camera
+
+    /// A crisp release, and the mechanism settling. `slow`: the exposure is long enough for a shake to show, so there's only the release, which is over before
+    /// the light comes in; `shutterClosed` is the other half.
+    static func shutter(slow: Bool = false) {
+        openUntil = slow ? CACurrentMediaTime() + 60 : 0
+        Haptics.shared.stop(.advance); Haptics.shared.stop(.developing)
+        feel(slow ? .open : .shutter)
+    }
+
+    /// The end of a slow exposure. Nothing, if it wasn't one.
+    static func shutterClosed() {
+        guard isOpen else { return }
+        openUntil = 0
+        feel(.closed)
+    }
+
+    private static var isOpen: Bool { CACurrentMediaTime() < openUntil }
+
+    /// Film wound on: the lever, the ratchet, the stop.
     static func advance() {
-        guard hapticsOn else { return }
-        let gen = UIImpactFeedbackGenerator(style: .light)
-        gen.prepare()
-        for i in 0..<3 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25 + Double(i) * 0.06) { gen.impactOccurred(intensity: 0.6) }
+        guard !isOpen else { return }
+        guard advanceSoundOn else { feel(.advance); return }
+        let felt = canBeFelt
+        CameraSound.shared.play(.advance) { heard in if felt { Haptics.shared.play(.advance, at: heard) } }
+    }
+
+    // MARK: controls
+
+    static func selection() { tick(.selection) }
+
+    static func click(_ kind: Click) {
+        switch kind {
+        case .third: tick(.third)
+        case .whole: tick(.whole)
+        case .rest: tick(.rest)
         }
     }
 
-    static func selection() {
-        if hapticsOn { UISelectionFeedbackGenerator().selectionChanged() }
+    /// The end of a dial's or a slider's travel.
+    static func stop() { feel(.stop); hear(.stop) }
+
+    /// The camera can't do that now.
+    static func refused() { feel(.refused) }
+
+    /// Something picked up (a photo pulled away, a long press taking hold), and put down.
+    static func lift() { feel(.lift) }
+    static func land() { feel(.land) }
+    /// Felt when it gets there, `seconds` from now.
+    static func land(in seconds: Double) { if canBeFelt { Haptics.shared.play(.land, at: CACurrentMediaTime() + seconds) } }
+
+    static func success() { feel(.success) }
+
+    // MARK: a print coming up
+
+    /// A slow swell, for as long as `Motion.develop`; then `developed`, whether it came up by itself or was skipped.
+    static func developing() { if !isOpen { feel(.developing) } }
+    static func developed() { Haptics.shared.stop(.developing); feel(.developed) }
+    /// Put away before it was up: the swell just ends.
+    static func cancelDeveloping() { Haptics.shared.stop(.developing) }
+
+    // MARK: -
+
+    private static func tick(_ kind: Feel) {
+        guard let kind = gate.pass(kind, at: CACurrentMediaTime()) else { return }
+        feel(kind); hear(kind)
     }
 
-    static func success() {
-        if hapticsOn { UINotificationFeedbackGenerator().notificationOccurred(.success) }
-    }
+    private static var canBeFelt: Bool { hapticsOn && CACurrentMediaTime() > handsOffUntil }
+    private static func feel(_ feel: Feel) { if canBeFelt { Haptics.shared.play(feel) } }
+    private static func hear(_ feel: Feel) { if advanceSoundOn { CameraSound.shared.play(feel) } }
 }
 
-/// A synthesised mechanical wind-on: a lever clack followed by a ratchet. Generated once, no audio files.
-final class FilmAdvanceSound {
-    static let shared = FilmAdvanceSound()
-    // Built lazily, after the audio session is set to mix: touching an engine's output first makes iOS treat the
-    // app as the main audio (solo ambient), which pauses music that's playing.
-    private var engine: AVAudioEngine?
-    private let player = AVAudioPlayerNode()
-    private var buffer: AVAudioPCMBuffer?
-    private var format: AVAudioFormat?
-    private var stopWork: DispatchWorkItem?
-
-    /// Camera sounds play over other audio, never interrupting it, and respect the silent switch.
-    static func configureSession() {
-        try? AVAudioSession.sharedInstance().setCategory(.ambient, mode: .default, options: [.mixWithOthers])
+/// Notices every finger that lands on a window, and takes no part in what it does there.
+private final class FingerLanding: UIGestureRecognizer {
+    init() {
+        super.init(target: nil, action: nil)
+        cancelsTouchesInView = false; delaysTouchesBegan = false; delaysTouchesEnded = false
     }
 
-    private init() {
-        let rate = 44_100.0
-        guard let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1) else { return }
-        let length = AVAudioFrameCount(rate * 0.42)
-        guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: length) else { return }
-        buf.frameLength = length
-        let out = buf.floatChannelData![0]
-        var seed: UInt32 = 0x1234567
-        func noise() -> Float { seed = seed &* 1664525 &+ 1013904223; return Float(Int32(bitPattern: seed)) / Float(Int32.max) }
-        func click(at t: Double, gain: Float, decay: Double, tone: Double) {
-            let start = Int(t * rate)
-            var lp: Float = 0
-            for i in 0..<Int(rate * decay * 6) where start + i < Int(length) {
-                let env = Float(exp(-Double(i) / (rate * decay)))
-                lp += (noise() - lp) * 0.35                      // soften the noise
-                let ring = Float(sin(2 * .pi * tone * Double(i) / rate))
-                out[start + i] += (lp * 0.8 + ring * 0.25) * env * gain
-            }
-        }
-        for i in 0..<Int(length) { out[i] = 0 }
-        click(at: 0.10, gain: 0.55, decay: 0.006, tone: 1800)     // lever
-        for k in 0..<7 { click(at: 0.16 + Double(k) * 0.032, gain: 0.22, decay: 0.003, tone: 3200) }   // ratchet
-        click(at: 0.39, gain: 0.35, decay: 0.005, tone: 1400)     // lever returns
-        buffer = buf
-        self.format = format
-    }
-
-    func play() {
-        guard let buffer, let format else { return }
-        Self.configureSession()
-        let engine = self.engine ?? {
-            let e = AVAudioEngine()
-            e.attach(player)
-            e.connect(player, to: e.mainMixerNode, format: format)
-            self.engine = e
-            return e
-        }()
-        if !engine.isRunning { try? engine.start() }
-        player.scheduleBuffer(buffer, at: nil, options: [.interrupts])
-        player.play()
-        // Let the audio hardware go once the sound has played.
-        stopWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.player.stop(); self?.engine?.stop() }
-        stopWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        state = .failed
+        Feedback.touched()
     }
 }

@@ -46,6 +46,9 @@ struct FilmStock: Identifiable, Hashable {
     // Optics & texture
     var grain = 0.5
     var grainSize = 1.0
+    /// Grain as a Fujifilm camera adds it (Grain Effect): one grey grain, as strong in the shadows as in the mid-tones,
+    /// instead of film's three dye layers.
+    var cameraGrain = false
     var halation = 0.5
     var halationTint = RGB(1.0, 0.32, 0.10)
     var bloom = 0.35          // diffusion glow
@@ -66,9 +69,22 @@ struct FilmStock: Identifiable, Hashable {
     var profileBlack = 0.0
     /// A profile's faded black: print values the darkest shadows lift to (a matte, milky shadow).
     var profileFade = RGB(0, 0, 0)
+    /// A profile's white-balance shift, in stops of red and blue against green, as on a Fujifilm camera (its recipes'
+    /// "+4 Red, -5 Blue"): warms greys and clouds and turns blue skies toward teal, before the profile. Brightness is kept.
+    var whiteShift = SIMD2<Double>(0, 0)
+    /// The camera's Highlight and Shadow settings turned down (0…1): share of the contrast a profile gives up far above
+    /// and far below middle grey, in scene light.
+    var softHighlights = 0.0, softShadows = 0.0
     /// Mist filter: share of the scene's light spread wide in front of the lens, as a Black Pro-Mist does. Highlights
     /// glow and lift the shadows around them, before the profile's tone curve.
     var mist = 0.0
+    /// How much of the mist filter's glow goes into its broad veil, against the tight halo (1: a strong filter; less keeps
+    /// the shadows around a bright window or sky dense).
+    var mistVeil = 1.0
+    /// A camera's own sharpening, before the grain: a Fujifilm file is crisp under its colour, where a scan is soft.
+    var detail = 0.0
+    /// A custom stock's sliders, for films that don't use the curve settings above (physical and profile stocks).
+    var controls = PrintControls()
 
     var isMonochrome: Bool { mono != nil }
     var displayName: String { "\(name) \(iso)" }
@@ -107,8 +123,6 @@ struct FilmStock: Identifiable, Hashable {
 }
 
 extension FilmStock {
-    static let randomID = "random"
-
     /// Reference print used to blend looks down: plain filmic tone, true colour, no texture.
     static let neutral: FilmStock = {
         var s = FilmStock(id: "neutral", name: "Neutral", iso: 100, blurb: "")
@@ -117,15 +131,25 @@ extension FilmStock {
         return s
     }()
 
+    /// The films in the camera, in the order they're shown.
+    static let camera: [FilmStock] = [physicalGold, memory, pine, clear, press]
+
+    /// Every film there has been. The ones that aren't in the camera any more (28 Dec 2026) stay for the photos taken on them.
     static let all: [FilmStock] = [honey, coast, valley, pine, dusk, twilight, night, reel, sunny, cross, bypass, clear,
                                    gold, physicalGold, street, memory, portrait, vivid, verde, mint, slide, peach, cream,
                                    silver, umber, noir, press]
 
-    /// Built-in and custom stocks.
+    /// Built-in stocks, and ones the user made while the app could do that.
     static func with(id: String) -> FilmStock? { builtIn(id: id) ?? StockRegistry.stock(id: id) }
     static func builtIn(id: String) -> FilmStock? { all.first { $0.id == id } }
-    /// Every stock the user can pick: built-ins, then their own.
-    static var available: [FilmStock] { all + StockRegistry.customs }
+    /// The films a photo can go on: the camera's, and before them any others it is or was on, so that it can go back.
+    static func choices(also ids: [String]) -> [FilmStock] {
+        var others: [FilmStock] = []
+        for id in ids where !camera.contains(where: { $0.id == id }) {
+            if let film = with(id: id), !others.contains(film) { others.append(film) }
+        }
+        return others + camera
+    }
 
     /// Golden-hour colour negative: cream highlights, olive-teal shadows, glowing halation.
     static let honey: FilmStock = {
@@ -296,7 +320,7 @@ extension FilmStock {
     /// Motion-picture look: teal shadows, orange skin and lights, gentle contrast.
     static let reel: FilmStock = {
         var s = FilmStock(id: "reel", name: "Reel", iso: 500,
-                          blurb: "Cinema stock. Teal shadows, orange skin and lamps, low contrast, soft glow.")
+                          blurb: "Cinema film. Teal shadows, orange skin and lamps, low contrast, soft glow.")
         s.exposureBias = 0.15
         s.contrast = RGB(0.62, 0.60, 0.56); s.balance = RGB(0.18, 0.0, -0.10)
         s.black = RGB(0.035, 0.07, 0.085); s.white = RGB(0.98, 0.95, 0.86)
@@ -385,7 +409,7 @@ extension FilmStock {
 
     /// After Kodak Gold 200: the warm, golden consumer film.
     static let gold: FilmStock = {
-        var s = FilmStock(id: "gold", name: "Gold", iso: 200,
+        var s = FilmStock(id: "gold", name: "Old Gold", iso: 200,
                           blurb: "After Kodak Gold. Warm and golden, rich yellows and reds, creamy highlights.")
         s.exposureBias = 0.15
         s.contrast = RGB(0.74, 0.72, 0.66); s.balance = RGB(0.14, 0.06, -0.16)
@@ -408,8 +432,8 @@ extension FilmStock {
     /// from its own datasheet (see PhysicalFilm and tools/film). The curves here only describe it for previews.
     static let physicalGold: FilmStock = {
         var s = gold.with(\.id, "gold-physical")
-        s.name = "Physical Gold"
-        s.blurb = "Kodak Gold 200 simulated from Kodak's own data, developed and lab-scanned, checked against real negatives."
+        s.name = "Gold"
+        s.blurb = "Kodak Gold, rebuilt from Kodak's own data. Warm light, rich yellows and real film grain."
         s.physical = "gold200"
         s.exposureBias = 0
         s.grain = 0; s.halation = 0                        // the physics makes both
@@ -569,16 +593,24 @@ extension FilmStock {
         return s
     }()
 
-    /// After Fujifilm's Classic Neg., fitted from Fujifilm's published F-Log2 data (green-teal shadows, pink
-    /// highlights, twisted snapshot colour), shot dreamy like Street.
+    /// The Fujifilm look of golden, glowing snapshots, as its shooters set the camera up: Classic Chrome (fitted from
+    /// Fujifilm's published F-Log2 data) on a warm-shifted daylight white balance with Highlight turned down, a light
+    /// mist filter and a grey Grain Effect. Settings follow a published recipe ("+4 Red, -5 Blue", DR400) and were
+    /// matched to 39 reference photos: teal skies, creamy light, dense warm blacks, crisp detail under fine grain.
     static let memory: FilmStock = {
         var s = FilmStock(id: "memory", name: "Memory", iso: 400,
-                          blurb: "After Fujifilm's Classic Neg., shot dreamy: pastel snapshot colour, mist-filter glow, faded shadows.")
-        s.profile = "memory"
-        s.exposureBias = 0.4; s.lightKept = 0.3
-        s.temperature = 0.35
+                          blurb: "After Fujifilm's Classic Chrome, set up warm and dreamy: teal skies, creamy light, a soft glow, fine grain.")
+        s.profile = "street"
+        s.exposureBias = 0.32; s.lightKept = 0.25
+        s.whiteShift = [0.22, -0.33]
+        s.softHighlights = 0.14
         s.saturation = 1.25
         dreamy(&s)
+        s.mist = 0.2; s.mistVeil = 0.4; s.flare = 0.3
+        s.softness = 0; s.detail = 0.5
+        s.profileFade = RGB(0.027, 0.027, 0.020)
+        s.highlightTint = RGB(0.008, 0.001, -0.012)
+        s.grain = 0.24; s.grainSize = 0.8; s.cameraGrain = true
         return s
     }()
 

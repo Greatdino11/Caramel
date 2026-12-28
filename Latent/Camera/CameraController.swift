@@ -11,17 +11,16 @@ struct LensOption: Identifiable, Hashable {
 
 enum FlashSetting: String, CaseIterable {
     case off, auto, on
-    var next: FlashSetting { self == .off ? .auto : self == .auto ? .on : .off }
-    var icon: String { self == .off ? "bolt.slash" : self == .auto ? "bolt.badge.automatic" : "bolt.fill" }
     var avMode: AVCaptureDevice.FlashMode { self == .off ? .off : self == .auto ? .auto : .on }
 }
 
 enum CameraError: LocalizedError {
-    case unavailable, noData, stopped
+    case unavailable, noData, stopped, refused
     var errorDescription: String? {
         switch self {
         case .unavailable: "The camera isn't available."
         case .noData: "The camera returned no image."
+        case .refused: "The camera couldn't take that photo. Try again."
         case .stopped: "The exposure stopped before any light was collected."
         }
     }
@@ -56,13 +55,15 @@ final class CameraController: NSObject {
     @ObservationIgnored private var stopWhenIdle = false
 
     var isSimulated: Bool { status == .simulated }
-    var isReady: Bool { (status == .running && sessionRunning) || status == .simulated }
+    /// Asked to start: a shot taken now waits its turn on the camera queue until it has.
+    private(set) var starting = false
+    var isReady: Bool { (status == .running && (sessionRunning || starting)) || status == .simulated }
 
     @ObservationIgnored let session = AVCaptureSession()
     @ObservationIgnored private let queue = DispatchQueue(label: "latent.camera")
     @ObservationIgnored private let photoOutput = AVCapturePhotoOutput()
     @ObservationIgnored private var input: AVCaptureDeviceInput?
-    @ObservationIgnored private var device: AVCaptureDevice?
+    @ObservationIgnored private var device: AVCaptureDevice? { didSet { dial.camera = device } }
     @ObservationIgnored private var rotation: AVCaptureDevice.RotationCoordinator?
     @ObservationIgnored private var inFlight: [Int64: PhotoDelegate] = [:]
     @ObservationIgnored private var configured = false            // camera queue only
@@ -89,7 +90,8 @@ final class CameraController: NSObject {
     @ObservationIgnored private var mainCamera: AVCaptureDevice?
     @ObservationIgnored private var baseZoom: CGFloat = 1
     @ObservationIgnored private var lensZoom: CGFloat = 1
-    @ObservationIgnored private var exposureBias: Float = 0
+    /// The exposure dial, kept on whichever camera is in use.
+    @ObservationIgnored private let dial = ExposureKeeper()
 
     private struct Setup { var ok: Bool; var lenses: [LensOption]; var selected: Int; var flash: Bool; var depth = false }
 
@@ -98,6 +100,14 @@ final class CameraController: NSObject {
         #if targetEnvironment(simulator)
         status = .simulated
         lenses = [LensOption(id: 0, label: "1", zoomFactor: 1)]
+        #if DEBUG
+        // "-lenses 4": the back of a Pro, to see its buttons.
+        let n = UserDefaults.standard.integer(forKey: "lenses")
+        if n > 1 {
+            lenses = zip([".5", "1", "2", "3"], [1, 2, 4, 6] as [CGFloat]).prefix(n).enumerated().map { LensOption(id: $0, label: $1.0, zoomFactor: $1.1) }
+            selectedLens = 1; canLockLens = true
+        }
+        #endif
         hasFrontCamera = true
         return
         #else
@@ -191,13 +201,14 @@ final class CameraController: NSObject {
             photoOutput.isPortraitEffectsMatteDeliveryEnabled = false
             photoOutput.isDepthDataDeliveryEnabled = false
             if session.canSetSessionPreset(.photo) { session.sessionPreset = .photo }   // back to the full-res format
-            photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported && !wantsZero
+            photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported && !zeroNow
         }
         pickPhotoDimensions(dev)
         if (try? dev.lockForConfiguration()) != nil {           // a format change resets zoom: keep the chosen lens
             dev.videoZoomFactor = min(max(zoom, dev.minAvailableVideoZoomFactor), dev.maxAvailableVideoZoomFactor)
             dev.unlockForConfiguration()
         }
+        dial.apply()
         noteDevice()
         return photoOutput.isDepthDataDeliveryEnabled
     }
@@ -233,7 +244,7 @@ final class CameraController: NSObject {
         guard configured, !wantsPortrait, let virtual = virtualDevice, let main = mainCamera, let current = device else { return false }
         let mainHas48 = main.formats.contains { $0.supportedMaxPhotoDimensions.contains { Int($0.width) * Int($0.height) > 40_000_000 } }
         let choice = Self.lensCamera(lensZoom: lensZoom, baseZoom: baseZoom, highResolution: wantsHighResolution, mainHas48: mainHas48,
-                                     needsPhysical: wantsZero || wantsSlowShutter,
+                                     needsPhysical: zeroNow || wantsSlowShutter,
                                      hasUltraWide: ultraWideCamera != nil, hasTele: teleCamera != nil)
         let target: AVCaptureDevice
         switch choice {
@@ -254,8 +265,8 @@ final class CameraController: NSObject {
         input = newInput
         device = target
         noteDevice()
-        if wantMain && !wantsZero { Self.useHighResolutionFormat(target) } else if session.canSetSessionPreset(.photo) { session.sessionPreset = .photo }
-        photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported && !wantsZero
+        if wantMain && !zeroNow { Self.useHighResolutionFormat(target) } else if session.canSetSessionPreset(.photo) { session.sessionPreset = .photo }
+        photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported && !zeroNow
         pickPhotoDimensions(target)
         if let conn = photoOutput.connection(with: .video), conn.isVideoMirroringSupported {
             conn.automaticallyAdjustsVideoMirroring = false; conn.isVideoMirrored = false
@@ -263,10 +274,7 @@ final class CameraController: NSObject {
         session.commitConfiguration()
         rotation = AVCaptureDevice.RotationCoordinator(device: target, previewLayer: nil)
         apply(zoom: zoomOnCurrentDevice)
-        if (try? target.lockForConfiguration()) != nil {
-            target.setExposureTargetBias(min(max(exposureBias, target.minExposureTargetBias), target.maxExposureTargetBias))
-            target.unlockForConfiguration()
-        }
+        dial.apply()
         Task { @MainActor in self.aeafLocked = false }
         return true
     }
@@ -295,11 +303,29 @@ final class CameraController: NSObject {
         return 1
     }
 
+    /// Whether the lens can give a photo straight off its sensor. iOS allows that only with no zoom at all, and 2× is the main camera
+    /// zoomed in: asking there closed the app. (Its middle alone would be 3MP.) It takes its usual RAW instead.
+    static func canTakeZero(lensZoom: CGFloat, baseZoom: CGFloat, hasTele: Bool) -> Bool {
+        lensZoom < baseZoom + 0.01 || (hasTele && lensZoom > baseZoom * 2.5)
+    }
+
+    /// Zero is on, and the lens in use can do it. Camera queue.
+    private var zeroNow: Bool { wantsZero && Self.canTakeZero(lensZoom: lensZoom, baseZoom: baseZoom, hasTele: teleCamera != nil) }
+
+    /// Camera queue. The kind of RAW for the lens in use, when the lens changed and the camera didn't.
+    private func matchRAW() {
+        guard configured, !wantsPortrait, let device, photoOutput.isAppleProRAWEnabled != (photoOutput.isAppleProRAWSupported && !zeroNow) else { return }
+        session.beginConfiguration()
+        photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported && !zeroNow
+        pickPhotoDimensions(device)
+        session.commitConfiguration()
+    }
+
     /// Manual shutter on or off (0 = automatic).
     func setSlowShutter(_ seconds: Double) {
         queue.async {
             self.wantsSlowShutter = seconds > 0
-            self.routeForResolution()
+            if !self.routeForResolution() { self.matchRAW() }
         }
     }
 
@@ -339,8 +365,8 @@ final class CameraController: NSObject {
         d.activeVideoMinFrameDuration = .invalid
         d.activeVideoMaxFrameDuration = .invalid
         if d.isExposureModeSupported(.continuousAutoExposure) { d.exposureMode = .continuousAutoExposure }
-        d.setExposureTargetBias(min(max(exposureBias, d.minExposureTargetBias), d.maxExposureTargetBias))
         d.unlockForConfiguration()
+        dial.apply()
         Task { @MainActor in self.aeafLocked = false }
     }
 
@@ -450,11 +476,12 @@ final class CameraController: NSObject {
             if self.routeForResolution() { return }
             self.session.beginConfiguration()
             // Leave a 48MP sensor format behind: single-frame RAW is 12MP.
-            if on, !self.wantsPortrait, self.session.canSetSessionPreset(.photo) { self.session.sessionPreset = .photo }
-            if !self.wantsPortrait { self.photoOutput.isAppleProRAWEnabled = self.photoOutput.isAppleProRAWSupported && !on }
+            if self.zeroNow, !self.wantsPortrait, self.session.canSetSessionPreset(.photo) { self.session.sessionPreset = .photo }
+            if !self.wantsPortrait { self.photoOutput.isAppleProRAWEnabled = self.photoOutput.isAppleProRAWSupported && !self.zeroNow }
             self.pickPhotoDimensions(dev)
             self.session.commitConfiguration()
             self.apply(zoom: self.zoomOnCurrentDevice)
+            self.dial.apply()
         }
     }
 
@@ -484,18 +511,40 @@ final class CameraController: NSObject {
     }
 
     /// Starts or stops the sensor (stopped while the roll or settings cover the viewfinder, and in the background).
-    func setRunning(_ running: Bool) {
+    /// `stopAfter`: seconds to keep it going first, in case the viewfinder comes straight back.
+    @MainActor
+    func setRunning(_ running: Bool, stopAfter: Double = 0) {
+        starting = running && isConfigured && !sessionRunning
         queue.async {
             self.wantsRunning = running
             guard self.configured else { return }
             if running {
                 self.stopWhenIdle = false
-                if !self.session.isRunning { self.session.startRunning() }
-            } else if self.session.isRunning {
-                // Never pull the sensor out from under a photo or long exposure still being taken: stop once done.
-                if !self.inFlight.isEmpty || self.stackOutput != nil { self.stopWhenIdle = true } else { self.session.stopRunning() }
-            }
+                if !self.session.isRunning {
+                    self.session.startRunning(); self.dial.apply()
+                    self.noteRunning()
+                    self.settle()
+                }
+            } else if stopAfter > 0 {
+                self.queue.asyncAfter(deadline: .now() + stopAfter) { self.stopIfUnwanted() }
+            } else { self.stopIfUnwanted() }
             self.noteRunning()
+        }
+    }
+
+    /// Camera queue.
+    private func stopIfUnwanted() {
+        guard !wantsRunning, session.isRunning else { return }
+        // Never pull the sensor out from under a photo or long exposure still being taken: stop once done.
+        if !inFlight.isEmpty || stackOutput != nil { stopWhenIdle = true } else { session.stopRunning() }
+        noteRunning()
+    }
+
+    /// Camera queue. Just started: a shot already waiting behind this gets a metered picture, not the first one off the sensor.
+    private func settle() {
+        for _ in 0..<15 {
+            usleep(20_000)
+            if device?.isAdjustingExposure != true { break }
         }
     }
 
@@ -530,7 +579,7 @@ final class CameraController: NSObject {
 
     /// Camera queue. Starts the session again if it should be running.
     private func restartIfWanted() {
-        if configured, wantsRunning, !session.isRunning { session.startRunning() }
+        if configured, wantsRunning, !session.isRunning { session.startRunning(); dial.apply() }
         noteRunning()
     }
 
@@ -545,7 +594,10 @@ final class CameraController: NSObject {
     /// Camera queue. Publishes whether frames are flowing.
     private func noteRunning() {
         let running = session.isRunning
-        Task { @MainActor in self.sessionRunning = running }
+        Task { @MainActor in
+            self.sessionRunning = running
+            self.starting = false
+        }
     }
 
     /// Switches between the back and front cameras.
@@ -594,7 +646,7 @@ final class CameraController: NSObject {
         // phone's tone mapping and sharpening. Portrait turns depth on below, after the session is set up.
         photoOutput.isPortraitEffectsMatteDeliveryEnabled = false
         photoOutput.isDepthDataDeliveryEnabled = false
-        photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported && !wantsZero
+        photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported && !zeroNow
         pickPhotoDimensions(dev)
         // Selfies come out the way the viewfinder showed them.
         if let conn = photoOutput.connection(with: .video), conn.isVideoMirroringSupported {
@@ -630,13 +682,14 @@ final class CameraController: NSObject {
             baseZoom = base; lensZoom = base
             apply(zoom: base)
         }
+        if position == .front { baseZoom = 1; lensZoom = 1 }                 // the back's lens isn't the front's zoom
         virtualDevice = position == .back && !dev.constituentDevices.isEmpty ? dev : nil
         mainCamera = position == .back ? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) : nil
         ultraWideCamera = position == .back ? AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back) : nil
         teleCamera = position == .back ? AVCaptureDevice.default(.builtInTelephotoCamera, for: .video, position: .back) : nil
 
         configured = true
-        routeForResolution()
+        if !routeForResolution() { matchRAW() }
         if wantsPortrait { _ = applyPortrait(true) }
         if wantsRunning, !session.isRunning { session.startRunning() }
         noteRunning()
@@ -658,8 +711,7 @@ final class CameraController: NSObject {
         return false
     }
 
-    /// Keep the lens the photographer chose: on a multi-lens camera iOS otherwise jumps to the ultra-wide by itself
-    /// for close focus (macro) or other conditions. Locked, it changes lens only when the zoom changes (a lens tap).
+    /// Macro on or off: up close, a multi-lens camera changes to the ultra-wide by itself, which focuses nearer. Locked, it never does.
     func setLensLock(_ on: Bool) {
         queue.async {
             self.wantsLensLock = on
@@ -672,10 +724,16 @@ final class CameraController: NSObject {
         let lockable = d.isVirtualDevice && d.constituentDevices.contains { $0.deviceType == .builtInUltraWideCamera }
         Task { @MainActor in self.canLockLens = lockable || self.virtualDevice?.constituentDevices.contains { $0.deviceType == .builtInUltraWideCamera } == true }
         guard lockable, (try? d.lockForConfiguration()) != nil else { return }
-        if wantsLensLock { d.setPrimaryConstituentDeviceSwitchingBehavior(.restricted, restrictedSwitchingBehaviorConditions: [.videoZoomChanged]) }
-        else { d.setPrimaryConstituentDeviceSwitchingBehavior(.auto, restrictedSwitchingBehaviorConditions: []) }
+        // The switching itself stays automatic. Restricting it to zoom changes froze the lens in use: turned off while macro was on, the
+        // camera stayed on the ultra-wide however far you moved away, and a lens tapped up close could end up there too.
+        d.fallbackPrimaryConstituentDevices = d.supportedFallbackPrimaryConstituentDevices.filter { Self.mayStandIn($0.deviceType, macro: !wantsLensLock) }
+        d.setPrimaryConstituentDeviceSwitchingBehavior(.auto, restrictedSwitchingBehaviorConditions: [])
         d.unlockForConfiguration()
     }
+
+    /// Whether a lens may take over from a longer one that can't focus so near or see in so little light. Without macro the ultra-wide may not;
+    /// the main camera still may for the telephoto, with the same framing.
+    static func mayStandIn(_ lens: AVCaptureDevice.DeviceType, macro: Bool) -> Bool { macro || lens != .builtInUltraWideCamera }
 
     private static func label(_ x: CGFloat) -> String {
         if x < 1 { return String(format: "%g", Double(x)).replacingOccurrences(of: "0.", with: ".") }
@@ -695,17 +753,12 @@ final class CameraController: NSObject {
         selectedLens = lens.id
         queue.async {
             self.lensZoom = lens.zoomFactor
-            if !self.routeForResolution() { self.apply(zoom: self.zoomOnCurrentDevice) }
+            if !self.routeForResolution() { self.matchRAW(); self.apply(zoom: self.zoomOnCurrentDevice) }
         }
     }
 
     func setExposureBias(_ ev: Float) {
-        queue.async {
-            self.exposureBias = ev
-            guard let d = self.device, (try? d.lockForConfiguration()) != nil else { return }
-            d.setExposureTargetBias(min(max(ev, d.minExposureTargetBias), d.maxExposureTargetBias))
-            d.unlockForConfiguration()
-        }
+        queue.async { self.dial.ev = ev }
     }
 
     /// `point` is in device coordinates (0…1, landscape-right sensor space).
@@ -792,6 +845,36 @@ final class CameraController: NSObject {
         return d.iso >= 800 || CMTimeGetSeconds(d.exposureDuration) >= 1.0 / 30
     }
 
+    /// An ordinary photo, as the camera itself would take it.
+    private var plainSettings: AVCapturePhotoSettings {
+        photoOutput.availablePhotoCodecTypes.contains(.hevc) ? AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc]) : AVCapturePhotoSettings()
+    }
+
+    /// Nothing is zoomed, by the camera or on the way to the photo: what a photo straight off the sensor asks for.
+    private var isUnzoomed: Bool {
+        guard let device, let conn = photoOutput.connection(with: .video) else { return false }
+        return device.constituentDevices.isEmpty && abs(device.videoZoomFactor - 1) < 0.0001 && abs(conn.videoScaleAndCropFactor - 1) < 0.0001
+    }
+
+    /// Camera queue. Puts right what would have the photo turned down: a zoom left over, or a size this camera doesn't take.
+    private func settle(zero: Bool) {
+        guard let device else { return }
+        if zero, device.constituentDevices.isEmpty, !isUnzoomed { apply(zoom: 1) }
+        let size = photoOutput.maxPhotoDimensions
+        if !device.activeFormat.supportedMaxPhotoDimensions.contains(where: { $0.width == size.width && $0.height == size.height }) { pickPhotoDimensions(device) }
+    }
+
+    /// Asks for the photo. Returns why, if the camera turns it down; nothing has been taken then, and `delegate` hears nothing.
+    static func request(_ settings: AVCapturePhotoSettings, from output: AVCapturePhotoOutput, delegate: AVCapturePhotoCaptureDelegate) -> String? {
+        LatentRequestPhoto(output, settings, delegate)
+    }
+
+    /// The last photo the camera turned down and why, kept on this phone, to find the cause by.
+    private func note(_ refusal: String, singleFrame: Bool) {
+        let lens = device.map { "\($0.deviceType.rawValue) at \($0.videoZoomFactor)" } ?? "no camera"
+        UserDefaults.standard.set("\(Date().ISO8601Format()) \(singleFrame ? "zero" : "photo"), \(lens): \(refusal)", forKey: "refusedPhoto")
+    }
+
     /// `shutter`: a manual shutter in seconds (up to what one frame allows), or 0 for automatic.
     func capture(flash: FlashSetting, location: CLLocation?, shutter: Double = 0) async throws -> CapturedFrame {
         if isSimulated {
@@ -809,19 +892,19 @@ final class CameraController: NSObject {
         defer { if shutter > 0 { let d = held; queue.async { self.releaseShutter(d) } } }
         return try await withCheckedThrowingContinuation { cont in
             queue.async {
-                let settings: AVCapturePhotoSettings
+                guard self.session.isRunning else { cont.resume(throwing: CameraError.unavailable); return }
                 let portrait = self.photoOutput.isDepthDataDeliveryEnabled
-                let bayer = self.wantsZero && !portrait
+                self.settle(zero: self.zeroNow && !portrait)
+                let bayer = self.zeroNow && !portrait && self.isUnzoomed
                     ? self.photoOutput.availableRawPhotoPixelFormatTypes.first(where: { AVCapturePhotoOutput.isBayerRAWPixelFormat($0) })
                     : nil
+                let settings: AVCapturePhotoSettings
                 if let bayer {
                     settings = AVCapturePhotoSettings(rawPixelFormatType: bayer)
                 } else if !portrait, let raw = self.photoOutput.availableRawPhotoPixelFormatTypes.first(where: { AVCapturePhotoOutput.isAppleProRAWPixelFormat($0) }) {
                     settings = AVCapturePhotoSettings(rawPixelFormatType: raw)
-                } else if self.photoOutput.availablePhotoCodecTypes.contains(.hevc) {
-                    settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
                 } else {
-                    settings = AVCapturePhotoSettings()
+                    settings = self.plainSettings
                 }
                 settings.maxPhotoDimensions = self.photoOutput.maxPhotoDimensions
                 // Less multi-frame fusion = less of the over-processed phone look. In low light, allow full
@@ -842,13 +925,20 @@ final class CameraController: NSObject {
                    conn.isVideoRotationAngleSupported(angle) {
                     conn.videoRotationAngle = angle
                 }
-                let id = settings.uniqueID
-                let delegate = PhotoDelegate(location: location, singleFrame: bayer != nil) { [weak self] result in
-                    self?.queue.async { self?.inFlight[id] = nil; self?.stopIfIdle() }
-                    cont.resume(with: result)
+                let send = { (settings: AVCapturePhotoSettings, singleFrame: Bool) -> String? in
+                    let id = settings.uniqueID
+                    let delegate = PhotoDelegate(location: location, singleFrame: singleFrame) { [weak self] result in
+                        self?.queue.async { self?.inFlight[id] = nil; self?.stopIfIdle() }
+                        cont.resume(with: result)
+                    }
+                    self.inFlight[id] = delegate
+                    let refusal = Self.request(settings, from: self.photoOutput, delegate: delegate)
+                    if let refusal { self.inFlight[id] = nil; self.note(refusal, singleFrame: singleFrame) }
+                    return refusal
                 }
-                self.inFlight[id] = delegate
-                self.photoOutput.capturePhoto(with: settings, delegate: delegate)
+                // Turned down (which used to close the app), the moment is still kept, as an ordinary photo.
+                guard send(settings, bayer != nil) != nil else { return }
+                if send(self.plainSettings, false) != nil { cont.resume(throwing: CameraError.refused); self.stopIfIdle() }
             }
         }
     }
@@ -862,6 +952,11 @@ private final class PhotoDelegate: NSObject, AVCapturePhotoCaptureDelegate {
         self.location = location
         self.singleFrame = singleFrame
         self.completion = completion
+    }
+
+    /// The light has been let in: from here on it's only processing.
+    func photoOutput(_ output: AVCapturePhotoOutput, didCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings) {
+        Task { @MainActor in Feedback.shutterClosed() }
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {

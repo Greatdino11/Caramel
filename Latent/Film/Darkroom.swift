@@ -1,5 +1,6 @@
 import CoreImage
 import CoreImage.CIFilterBuiltins
+import CoreLocation
 import CoreVideo
 import ImageIO
 import UIKit
@@ -38,7 +39,8 @@ actor Darkroom {
            let t = (exif[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.doubleValue,
            let n = (exif[kCGImagePropertyExifFNumber as String] as? NSNumber)?.doubleValue,
            let iso = options.iso, t > 0, n > 0, iso > 0 {
-            options.sceneEV = log2(n * n / t) - log2(iso / 100)
+            // How bright the scene was, not how much light the dial asked for: at +1 the camera exposes as if it were a stop darker.
+            options.sceneEV = log2(n * n / t) - log2(iso / 100) + (options.dial ?? 0)
             options.shutter = t
         }
         options.negativeFormat = NegativeCodec.current
@@ -89,12 +91,13 @@ actor Darkroom {
 
     /// One pano shot, decoded to scene light and held in memory until the panorama is stitched. Scaled so five fit
     /// comfortably (long side ≤ 3024 px).
-    func panoScene(of frame: CapturedFrame) throws -> (image: CIImage, sceneReferred: Bool) {
+    /// `light`: also measure the light's own colour (the first shot's: the white balance is locked for the rest).
+    func panoScene(of frame: CapturedFrame, light: Bool = false) throws -> (image: CIImage, sceneReferred: Bool, lightCast: [Double]?) {
         let (decoded, sceneReferred) = try decode(frame)
         let long = max(decoded.extent.width, decoded.extent.height)
         let k = min(1, 3024 / long)
         let scaled = k < 0.999 ? decoded.applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: k]) : decoded
-        return (try materialize(scaled), sceneReferred)
+        return (try materialize(scaled), sceneReferred, light ? lightCast(of: frame) : nil)
     }
 
     /// A small plain rendering of a pano shot, for lining up the next one.
@@ -104,13 +107,18 @@ actor Darkroom {
         return context.createCGImage(small, from: small.extent, format: .RGBA8, colorSpace: sRGB)
     }
 
+    /// Stitches the pano shots into one frame, ready to develop.
+    func stitch(_ scenes: [CIImage], sceneReferred: Bool, focal35: Double?, metadata: [String: Any], location: CLLocation? = nil) throws -> CapturedFrame {
+        let stitched = try materialize(Panorama.stitch(scenes, focal35: focal35))
+        return CapturedFrame(source: .image(stitched, sceneReferred: sceneReferred), metadata: metadata, location: location)
+    }
+
     /// Stitches the pano shots and develops the result as one frame.
     func developPanorama(_ scenes: [CIImage], sceneReferred: Bool, focal35: Double?, metadata: [String: Any],
                          stock: FilmStock, options: DevelopOptions) throws -> DevelopResult {
-        let stitched = try materialize(Panorama.stitch(scenes, focal35: focal35))
         var o = options
         o.aspect = nil; o.cropShift = nil; o.portraitLens = nil
-        return try develop(CapturedFrame(source: .image(stitched, sceneReferred: sceneReferred), metadata: metadata), stock: stock, options: o)
+        return try develop(stitch(scenes, sceneReferred: sceneReferred, focal35: focal35, metadata: metadata), stock: stock, options: o)
     }
 
     /// Prints a stored negative again, on any stock.
@@ -148,26 +156,42 @@ actor Darkroom {
         }
         guard let shot = decode(daylight: false), let day = decode(daylight: true),
               shot.w == day.w, shot.h == day.h else { return nil }
-        let n = shot.w * shot.h
-        func lum(_ i: Int) -> Double { 0.2126 * Double(shot.px[i * 4]) + 0.7152 * Double(shot.px[i * 4 + 1]) + 0.0722 * Double(shot.px[i * 4 + 2]) }
+        return Self.lightCast(shot: shot.px, daylight: day.px)
+    }
+
+    /// The same from the two decodes' pixels (RGBA, linear): gains with a mean of 1.
+    static func lightCast(shot: [Float], daylight day: [Float]) -> [Double]? {
+        let n = min(shot.count, day.count) / 4
+        func lum(_ i: Int) -> Double { 0.2126 * Double(shot[i * 4]) + 0.7152 * Double(shot[i * 4 + 1]) + 0.0722 * Double(shot[i * 4 + 2]) }
         // Only pixels well under the sensor's clip in both decodes: near it the RAW's highlight recovery renders
         // both balances alike, so a frame with the lamp in view or blown areas read as far less warm than it was.
         // (Fall back to every pixel if a frame has almost nothing under the clip.)
-        var use = (0..<n).filter { i in (0..<3).allSatisfy { shot.px[i * 4 + $0] > 1e-4 && shot.px[i * 4 + $0] < 1 && day.px[i * 4 + $0] < 1 } }
-        if use.count < 200 { use = (0..<n).filter { i in (0..<3).allSatisfy { shot.px[i * 4 + $0] > 1e-4 } } }
+        var use = (0..<n).filter { i in (0..<3).allSatisfy { shot[i * 4 + $0] > 1e-4 && shot[i * 4 + $0] < 1 && day[i * 4 + $0] < 1 } }
+        if use.count < 200 { use = (0..<n).filter { i in (0..<3).allSatisfy { shot[i * 4 + $0] > 1e-4 } } }
         guard !use.isEmpty else { return nil }
         let dark = use.map(lum).sorted()[use.count / 5]          // skip the darkest fifth (noise)
         var ratios: [[Double]] = [[], [], []]
         for i in use where lum(i) > dark {
-            let d = (0..<3).map { Double(day.px[i * 4 + $0]) }
+            let d = (0..<3).map { Double(day[i * 4 + $0]) }
             guard d.allSatisfy({ $0.isFinite }) else { continue }
-            for c in 0..<3 { ratios[c].append(d[c] / Double(shot.px[i * 4 + c])) }
+            for c in 0..<3 { ratios[c].append(d[c] / Double(shot[i * 4 + c])) }
         }
         guard ratios[0].count > 100 else { return nil }
         let gains = ratios.map { r -> Double in let q = r.sorted(); return q[q.count / 2] }
         let mean = gains.reduce(0, +) / 3                         // colour only: exposure stays the camera's
-        let cast = gains.map { $0 / mean }
-        return cast.allSatisfy({ $0.isFinite && $0 > 0.2 && $0 < 5 }) ? cast : nil
+        guard mean > 0 else { return nil }
+        var cast = gains.map { $0 / mean }
+        guard cast.allSatisfy(\.isFinite), cast[0] > 0.2, cast[1] > 0.2 else { return nil }
+        // The warmest bulbs (under about 2450 K) leave almost no blue. Such a reading used to be thrown away, so 18 of 339 photos,
+        // the warmest of all, were developed as if in daylight. It's held at the warmest light the film's look was fitted to instead.
+        let warmest = 0.09, ratio = max(cast[2], 0.005) / cast[0]
+        if ratio < warmest {
+            let k = log(warmest) / log(ratio)
+            cast = cast.map { pow(max($0, 0.005), k) }
+            let m = cast.reduce(0, +) / 3
+            cast = cast.map { $0 / m }
+        }
+        return cast
     }
 
     /// Where auto-focus would put a frame's focus, from its stored depth map.
@@ -195,16 +219,17 @@ actor Darkroom {
     }
 
     /// The finished print as pixels (film, then border, date stamp and dust).
-    private func printImage(_ scene: CIImage, stock: FilmStock, options: DevelopOptions, depth: CIImage? = nil,
-                            clock: inout Stopwatch) throws -> CGImage {
+    func printImage(_ scene: CIImage, stock: FilmStock, options: DevelopOptions, depth: CIImage? = nil, sample: Bool = false,
+                    clock: inout Stopwatch) throws -> CGImage {
         let strength = min(1, max(0, options.strength ?? 1))
-        let cube = mixedCube(stock, strength: strength, expandSDR: !options.sceneReferred)
+        // A physical film prints from its own tables; the look table is only its plain half at partial strength.
+        let cube = stock.physical != nil && strength >= 0.999 ? Data() : mixedCube(stock, strength: strength, expandSDR: !options.sceneReferred)
         let effective = stock.scaled(by: strength)
         clock.lap("lut")
-        let lab = options.sceneReferred ? labCorrection(scene) : 0
+        let lab = options.sceneReferred ? labCorrection(scene, dial: options.dial ?? 0) : 0
         clock.lap("lab")
         let image = FilmPipeline.apply(stock: effective, to: scene, options: options, cube: cube, context: context, labEV: lab,
-                                       depth: depth)
+                                       depth: depth, sample: sample)
         clock.lap("graph+flare")
         guard let cg = context.createCGImage(image, from: image.extent, format: .RGBA8, colorSpace: sRGB) else {
             throw DarkroomError.render
@@ -283,6 +308,44 @@ actor Darkroom {
         return try previewPrint(source, options: options, stock: stock, maxPixel: maxPixel)
     }
 
+    /// A photo made small, for `sample`: its negative (nil: the test scene), read and scaled once for all the films shown on it.
+    func sampleScene(negative: URL?, format: Int?, maxPixel: CGFloat = 1280) throws -> CIImage {
+        let source: CIImage
+        if let negative {
+            guard let stored = CIImage(contentsOf: negative) else { throw DarkroomError.decode }
+            source = NegativeCodec.decode(stored, format: format)
+        } else { source = SimulatedScene.capture }
+        let long = max(source.extent.width, source.extent.height)
+        return try materialize(source.applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: min(1, maxPixel / long)]))
+    }
+
+    /// The photo's own settings for `sample`, less what would get in the way of comparing films.
+    static func sampleOptions(_ recipe: DevelopOptions?, film: FilmStock, strength: Double, grain: Double = 0.7) -> DevelopOptions {
+        var o = recipe ?? DevelopOptions()
+        if recipe == nil { o.sceneReferred = false; o.negativeFormat = nil }
+        o.aspect = .r1x1; o.cropShift = nil; o.portraitLens = nil; o.lightLeak = nil; o.expired = nil; o.customStock = nil
+        o.strength = strength
+        // Grain is never drawn finer than a pixel, so on a print this small it comes out coarser than on the photo. With 0.7 of it, the
+        // pictures are closest to full-size prints shrunk to the same size (Physical Gold's grain is right as it is).
+        if film.physical == nil { o.grainAmount *= grain }
+        return o
+    }
+
+    /// That photo on one film, for the film picker. Not worth making if the card has scrolled away since.
+    func sample(_ scene: CIImage, options: DevelopOptions, stock: FilmStock, shrunkTo side: CGFloat? = 600) throws -> CGImage {
+        try Task.checkCancellation()
+        return try previewPrint(scene, options: options, stock: stock, maxPixel: max(scene.extent.width, scene.extent.height), shrunkTo: side)
+    }
+
+    /// A small print with everything on it, border and date too, made as the real one is: for a picture that keeps up with the controls.
+    func quickPrint(_ scene: CIImage, stock: FilmStock, options: DevelopOptions, depth: CIImage? = nil) throws -> CGImage {
+        try Task.checkCancellation()
+        var clock = Stopwatch("quick print \(stock.id)")
+        let print = try printImage(scene, stock: stock, options: options, depth: depth, sample: true, clock: &clock)
+        clock.done()
+        return print
+    }
+
     /// A small print of a double exposure, for choosing the order and balance before exposing it for real.
     func doubleExposurePreview(_ a: Data, _ ra: DevelopOptions, _ b: Data, _ rb: DevelopOptions, balance: Double,
                                stock: FilmStock, options: DevelopOptions, maxPixel: CGFloat = 1000) throws -> CGImage {
@@ -293,14 +356,20 @@ actor Darkroom {
         return try previewPrint(combined, options: o, stock: stock, maxPixel: maxPixel)
     }
 
-    private func previewPrint(_ source: CIImage, options: DevelopOptions, stock: FilmStock, maxPixel: CGFloat) throws -> CGImage {
+    private func previewPrint(_ source: CIImage, options: DevelopOptions, stock: FilmStock, maxPixel: CGFloat, shrunkTo: CGFloat? = nil) throws -> CGImage {
         var options = options
         let long = max(source.extent.width, source.extent.height)
         let small = try materialize(source.applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: min(1, maxPixel / long)]))
         options.dateStamp = false; options.frame = .none; options.dust = nil
         let cube = LUT.build(stock, expandSDR: !options.sceneReferred, dimension: 25)
-        let lab = options.sceneReferred ? labCorrection(small) : 0
-        let image = FilmPipeline.apply(stock: stock, to: small, options: options, cube: cube, context: context, labEV: lab, cubeDimension: 25)
+        let lab = options.sceneReferred ? labCorrection(small, dial: options.dial ?? 0) : 0
+        var image = FilmPipeline.apply(stock: stock, to: small, options: options, cube: cube, context: context, labEV: lab, cubeDimension: 25,
+                                       sample: shrunkTo != nil)
+        if let shrunkTo {
+            let k = shrunkTo / max(image.extent.width, image.extent.height)
+            if k < 1 { image = image.clampedToExtent().applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: k])
+                .cropped(to: CGRect(x: 0, y: 0, width: (image.extent.width * k).rounded(.down), height: (image.extent.height * k).rounded(.down))) }
+        }
         guard let cg = context.createCGImage(image, from: image.extent, format: .RGBA8, colorSpace: sRGB) else { throw DarkroomError.render }
         return cg
     }
@@ -321,8 +390,9 @@ actor Darkroom {
 
     /// Printer correction, like a film lab: RAW frames are exposed to protect highlights, so a backlit scene comes
     /// out dark. Measure the frame's (centre-weighted) log-average brightness and print it partway toward normal.
-    /// Deterministic for a given negative, so re-developing gives the same result.
-    private func labCorrection(_ scene: CIImage) -> Double {
+    /// Deterministic for a given negative, so re-developing gives the same result. `dial`: how much brighter or darker the
+    /// photographer had the camera make the frame. The lab corrects it as if that were 0, so the change stays in the print.
+    private func labCorrection(_ scene: CIImage, dial: Double = 0) -> Double {
         let e = scene.extent
         guard e.width > 0, e.height > 0 else { return 0 }
         let w = 48, h = max(8, Int((48 * e.height / e.width).rounded()))
@@ -343,7 +413,7 @@ actor Darkroom {
             }
         }
         guard weights > 0 else { return 0 }
-        let logAverage = sum / weights
+        let logAverage = sum / weights - dial
         let target = log2(0.15)
         return min(1.4, max(-0.6, (target - logAverage) * 0.8))
     }

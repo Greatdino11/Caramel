@@ -6,7 +6,7 @@ import UIKit
 enum AspectRatio: String, CaseIterable, Identifiable, Codable {
     case r3x2 = "3:2", r4x3 = "4:3", r1x1 = "1:1", r16x9 = "16:9", pano = "65:24"
     var id: String { rawValue }
-    var label: String { self == .pano ? "XPAN" : rawValue }    // not "PANO": that's the stitching mode
+    var label: String { self == .pano ? "XPan" : rawValue }    // not "PANO": that's the stitching mode
     /// Long side divided by short side.
     var longOverShort: CGFloat {
         switch self {
@@ -98,9 +98,14 @@ struct DevelopOptions: Codable {
     /// How bright the scene really was, as EV at ISO 100 (from the capture's shutter, aperture and ISO), so a film
     /// stock can be exposed like a real film camera would have been in that light. nil: unknown (older frames).
     var sceneEV: Double? = nil
+    /// What the exposure dial said, in stops, when the camera has already given the frame that much more or less light.
+    /// The print keeps it: without this, the lab evens out a frame made brighter or darker on purpose. nil: not known
+    /// (frames from before it was noted, imports), so those print as they always did.
+    var dial: Double? = nil
     /// The capture's shutter time in seconds (a deliberately slow one is given to the film camera too).
     var shutter: Double? = nil
-    /// CRISP detail: half the stock's lens softness and colour fringing, for a sharper, modern-scan look.
+    /// Half the stock's lens softness and colour fringing. No longer offered (27 Dec 2026): kept so that photos taken with it look the same when they're
+    /// developed again.
     var crisp: Bool? = nil
     /// How expired the film was (0…1): fogged blacks, faded contrast, a colour shift and coarser grain.
     var expired: Double? = nil
@@ -114,6 +119,12 @@ struct DevelopOptions: Codable {
     var portraitLens: PortraitLens? = nil
     var blurAmount: Double? = nil      // 0…1
     var focusDepth: Double? = nil      // 0 far … 1 near, in the frame's normalised depth
+
+    /// The exposure dial for a new frame. On the phone the camera has already given it that light; in the simulator the darkroom does.
+    mutating func setDial(_ ev: Double, bySensor: Bool) {
+        exposure = bySensor ? 0 : ev
+        dial = bySensor && ev != 0 ? ev : nil
+    }
 
     /// Fixed per frame, so dust and leaks come out the same every time it's developed.
     var seed: UInt64 { UInt64(abs(date.timeIntervalSince1970 * 1000)) }
