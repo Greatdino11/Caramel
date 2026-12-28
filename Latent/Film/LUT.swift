@@ -88,9 +88,11 @@ enum LUT {
             let l = RGB(repeating: luma(c))
             c = l + (c - l) * s.saturation
             c = RGB(max(c.x, 0), max(c.y, 0), max(c.z, 0))
-            y = RGB(curve(c.x, s.contrast.x, s.balance.x, s.black.x, s.white.x, toe: s.toe),
-                    curve(c.y, s.contrast.y, s.balance.y, s.black.y, s.white.y, toe: s.toe),
-                    curve(c.z, s.contrast.z, s.balance.z, s.black.z, s.white.z, toe: s.toe))
+            // One at a time: slower Macs give up on working out the types of all three at once.
+            let red = curve(c.x, s.contrast.x, s.balance.x, s.black.x, s.white.x, toe: s.toe)
+            let green = curve(c.y, s.contrast.y, s.balance.y, s.black.y, s.white.y, toe: s.toe)
+            let blue = curve(c.z, s.contrast.z, s.balance.z, s.black.z, s.white.z, toe: s.toe)
+            y = RGB(red, green, blue)
             y = keepHighlightColour(y, scene: c, s)
         }
         let l = luma(y)
