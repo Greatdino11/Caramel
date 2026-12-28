@@ -1,103 +1,113 @@
 # Caramel
 
-Called Latent until December 2026. The project, the bundle ID and the backup file type keep the old name, so rolls and backups carry on working.
+*Called Latent until December 2026. The project, bundle ID and backup files keep the old name, so existing rolls carry on working.*
 
-An original iOS film camera inspired by how **mood.camera** (Alex Fox) works: a point-and-shoot with no live
-filter preview, where each frame "develops" after you take it. All names, film looks, code and artwork here are new.
+An iPhone camera that works like a film camera. You choose a film, take the photo without seeing the effect, and watch it develop. Caramel keeps a digital "negative" of every frame, so you can print it again on a different film later.
 
-## How this was derived
+![One photo of pine trees, a red crane and a campus building, cut into seven strips that are each printed on a different film: Press, Twilight, Gold 200, Slide, Memory, Umber and Cross.](docs/films.jpg)
 
-mood.camera isn't installed on this Mac. App Store binaries are FairPlay-encrypted, and decrypting them would
-mean circumventing DRM, so the app's code was **not** decompiled. The feature set comes from its public App Store
-listing and a published review:
+<sub>One photo I took with the app, printed on seven of the films it has had.</sub>
 
-| Observed in public sources | How Caramel does it |
+Caramel has five films: Gold 200, Memory, Pine, Clear and Press (black and white). Pine, Clear and Press are looks tuned by eye, and Memory is fitted to color data Fujifilm publishes. One goes much further: **Gold 200 is a simulation of the Kodak film** (called Physical Gold in the code), built from the film's own datasheet.
+
+![Three screens from Latent: the camera with a row of film stocks under the viewfinder, a frame being developed on a film called Peach, and a roll of 27 frames.](docs/app.png)
+
+<sub>Screens from Latent, before the December 2026 redesign.</sub>
+
+## Simulating a real film
+
+A filter changes the colors of a finished photo. Gold 200 starts from the light in the scene and follows it through the film, the developer and the lab scanner:
+
+```mermaid
+flowchart LR
+    A["Light from<br/>the RAW photo"] --> B["Lens<br/>flare, blur"]
+    B --> C["Film<br/>three color layers,<br/>halation"]
+    C --> D["Development<br/>layers affect each other,<br/>edges, grain"]
+    D --> E["Lab scanner<br/>color correction,<br/>auto level, sharpening"]
+    E --> F["Finished scan"]
+```
+
+- **The film's response comes from Kodak.** I digitized the curves in the Gold 200 datasheet (E-7022): how strongly each layer reacts to each wavelength, and how dense it gets with more light.
+- **The heavy math runs ahead of time.** A Python model ([`tools/film`](tools/film)) works with full light spectra and bakes the result into lookup tables. The app runs those on the phone's GPU, along with the steps that depend on neighboring pixels, such as grain, halation and edge effects ([`PhysicalFilm.swift`](Latent/Film/PhysicalFilm.swift)).
+- **It was tuned against real film**: matched film and digital shots of the same scenes, and several hundred lab scans.
+
+![The same photo twice: on Gold, a softer look tuned by eye, and on Physical Gold, which has brighter highlights, stronger color and visible grain.](docs/gold.jpg)
+
+<sub>Left: an older film, also called Gold, that was tuned by eye and has since been removed. Right: the simulation.</sub>
+
+### Can you tell it from real film?
+
+Sometimes. I trained a small classifier to pick the app's photos out from real Gold 200 scans, using scans I had kept aside and never tuned the film on. 50% would mean it can't tell. Real photographers get picked out too, because everyone has their own places and habits, so the fair target is their score.
+
+| How often it's picked out | Caramel | Real photographers' film |
+|---|---|---|
+| **Daylight**, overall | 86% | 66–95% |
+| Daylight, grain only | 54% | 49–73% |
+| Daylight, color only | 88% | 72–78% |
+| **Indoor lamps**, overall | 97% | 84–86% |
+
+In daylight the grain and the overall look fall within the range of real film. The color doesn't yet, and lamp-lit rooms are still easy to spot. This is a small test, with four photographers in daylight and two under lamps (22 December 2026).
+
+## The films
+
+There were 27 until December 2026. Five was easier to choose from, so the rest were removed; photos already taken on them keep their look. The same photo on all 27:
+
+![A grid of one photo of trees and a campus building, printed on all 27 films, from warm Honey to black and white Press, with Gold 200 highlighted.](docs/stocks.jpg)
+
+## What else it does
+
+- **Capture:** ProRAW, 48 MP, single-frame Bayer RAW, double exposures and stitched panoramas
+- **Develop again any time:** change the film, exposure, crop, grain, light leaks or date stamp from the saved negative, and undo it or go back to the first print
+- **Portraits:** Portrait photos you import keep their depth, so lens blur and focus can change later
+- **Around the phone:** Apple Watch shutter, Home Screen photo widget and Control Center button
+- **Sharing:** a border or an Instagram layout goes on a copy, not on the photo
+- **Backup:** the whole roll, negatives included, in one file
+- **Photos library:** each frame stays one photo, updated in place when you develop it again
+
+## Run it
+
+You need Xcode and iOS 17 or later.
+
+1. Open `Latent.xcodeproj`.
+2. Under Signing, choose your team and change the bundle ID.
+3. Run it on an iPhone.
+
+The simulator has no camera, so the viewfinder shows a drawn test scene, the one in the screenshots. Launch with `-demoRoll` to develop it on every film.
+
+> **Known issue:** in the iOS 18.2 simulator, developing a saved frame again gives a black picture. That simulator can't read back a full-size 10-bit HEIF it has just saved, even outside the app. The negatives themselves are fine and open normally on a Mac. One test fails there for the same reason.
+
+<details>
+<summary><b>How the code is organized</b></summary>
+
+About 27,000 lines of Swift, plus 1,500 lines of Python for the film model.
+
+| Path | What's there |
 |---|---|
-| No live preview of the look; result revealed after capture | Plain viewfinder; roll thumbnail "develops" in over ~2.4 s |
-| 14 colour emulations, hide & reorder | Five films (4 colour, 1 B&W), always all in sight; the ones offered before still develop the photos taken on them |
-| Phone photos look over-processed | Shoots **Apple ProRAW** and decodes it neutrally (no local tone mapping, sharpening or boost curve); the stock's film curve does the tone |
-| Film grain modelled on development, adjustable | Midtone-weighted grain in gamma space, size per stock, a slider in the options and in Edit |
-| Halation from the brightest highlights (gain map) | Highlight mask → wide + tight blur → tinted glow; iOS 18 loads the HDR gain map |
-| Filmic, compressed dynamic range | `CIToneMapHeadroom` rolloff (iOS 18) + per-stock S-curve, black lift, white shoulder |
-| On-screen exposure dial | ±2 EV ruler in ⅓ stops, drives the sensor's exposure bias on whichever camera is in use, and the print keeps the change |
-| Multiple aspect ratios, optional grid & level | 3:2, 4:3, 1:1, 16:9, 65:24 pano; grid; CoreMotion level |
-| Default lens per focal length | Lens buttons from the virtual device's switch-over zooms (.5 / 1 / tele) |
-| (Requested) change the look afterwards | Every frame keeps a 10-bit "negative" (`<base>.neg.heic`) + recipe; re-develop on any stock from the roll |
-| Lens character | Bloom, softness, lateral chromatic aberration, lens-flare ghosts from bright point sources |
-| Custom frames added at capture | White, black or 35mm border, put round a copy when you share it |
-| Optionally save the original too | Settings ▸ Photos ▸ Keep the original underneath |
+| `Latent/Camera/` | Capture with AVFoundation, exposure, level, location |
+| `Latent/Film/` | The film engine: stocks, lookup tables, developing, Physical Gold, portraits, panoramas |
+| `Latent/Storage/` | The roll, negatives and recipes, and syncing with Photos |
+| `Latent/UI/` | Camera, roll, editing and settings, in SwiftUI |
+| `LatentWatch/`, `LatentControls/` | Apple Watch app, widget and Control Center button |
+| `LatentTests/` | More than 300 tests |
+| `tools/film/` | The Python model of Kodak Gold 200 |
+| `tools/lookbook.sh` | Renders sample photos on every film, to compare looks before and after a change |
 
-Not built: a custom preset editor, 24MP mode. Double exposure, panorama and a date stamp are extras.
+The other films share one pipeline ([`Darkroom.swift`](Latent/Film/Darkroom.swift)), working on scene light: crop → exposure → color table and film curve → halation → bloom → softness → lens fringing → flare → vignette → grain → date stamp and border.
 
-## Using it
-
-- **Shoot:** shutter, or either volume button. Double-tap the viewfinder (or the camera button in its corner) for the front camera.
-- **Options:** the button at the bottom right of the viewfinder: grain, flare, shape, timer, flash, panorama.
-  Photo size (12MP, 48MP, Zero), macro and the grid are set once, in Settings ▸ Camera (at the bottom of the options).
-- **Roll:** tap the thumbnail → newest frame full screen; swipe sideways, pinch/double-tap to zoom, swipe down for the grid.
-  Long-press in the grid (or the ✓ button) to select several frames: save, share, re-develop, delete.
-  Deleted frames keep their negatives in Settings ▸ Deleted photos until you put them back or clear them.
-- **A photo** opens to look at: Share, Edit and Delete are under it, and the i has how it was taken. Share puts a border round a copy
-  (white, black, 35mm) or lays it out for Instagram; the photo itself doesn't change.
-- **Changed your mind:** Undo, in Edit, takes back the latest change, again for the one before (until the app closes).
-  Original puts back the first print, any time later. The original print is kept once a frame is changed;
-  Settings ▸ Storage & backup shows how much room they take and can discard them.
-- **Edit** (from the photo's negative): Film = film + strength, Light = push/pull ±2 EV, Crop = full frame or any shape,
-  Effects = grain, flare, halation, dust, light leak, date stamp.
-- **Photos:** each frame is one asset, edited in place when re-developed; with "Keep the original underneath" the RAW
-  is the base image and Photos ▸ Revert returns it.
-- **Control Center / Lock Screen:** add the "Caramel Camera" control (iOS 18) — `LatentControls/` widget extension.
-- **Portrait:** iPhone Portrait-mode photos you import keep their depth; Edit's Lens tool sets the lens (Classic, Bubble,
-  Swirl), blur and focus.
-- **Films:** there are five, all in a row on the camera: Gold (Kodak Gold), Memory (Fujifilm), Pine, Clear and Press (black & white).
-  Tap Compare above them, or swipe up on them, to see your latest photo on each. A photo taken on a film that has since been removed keeps it, and can go back to it.
-- Settings also has: location tagging, full-screen reveal, haptics, camera sounds, storage usage and discarding old negatives.
-
-## Development
-
-- **Tests:** `xcodebuild test -project Latent.xcodeproj -scheme Latent -destination 'platform=iOS Simulator,name=iPhone 16 Pro'`
-  (film curves, crop maths, old-recipe compatibility, negative round-trip, roll archive safety, EXIF dates).
-- **Lookbook:** `tools/lookbook.sh out.jpg [--raw]` renders sample photos (or `tools/lookbook-input/`) through
-  every stock in the Simulator and writes a contact sheet — run before and after a look change.
-- **Calibrating on real captures:** open a photo, i ▸ Share the negative (or select several ▸ Share negatives), AirDrop
-  them here, put them in the app's `Documents/DemoNegatives/`, launch with `-demoNegatives`.
-- **Installing without a cable:** `./install-when-ready.sh` waits for the phone (e.g. on its Personal Hotspot) and
-  installs offline. `dist/Latent.ipa` is the same build for SideStore.
-- **Backing up or moving the roll** (e.g. to a SideStore install): Settings ▸ Storage & backup ▸ Back up the roll / Bring a roll in (`.latentroll`).
-  It needs as much free space as the roll takes, carries day names, links to Photos and any films made in earlier versions, and leaves Deleted frames out.
-- **Expiry:** copies signed with a free Apple account stop opening after 7 days. Settings shows when; the app warns
-  two days ahead, and can send a reminder. Install over the top: deleting the app deletes the roll.
-
-## Layout
-
-```
-Latent/
-  App/        LatentApp (theme), AppModel (capture → develop → save)
-  Camera/     CameraController (AVFoundation), CameraPreview, LevelMonitor, SimulatedScene
-  Film/       FilmStock (looks), LUT (cube generator), Darkroom (develop actor, LUT cache, lab exposure, NegativeCodec),
-              FilmPipeline (Core Image stages), Finisher (date stamp, border, JPEG), DevelopTypes
-  Storage/    RollStore (roll, negatives, recipes, Photos linking, storage), ShotStore (shots kept on disk until developed),
-              PhotosQueue (frames that still have to reach Photos), RollArchive, Preferences
-  LatentTests/  unit tests      tools/  lookbook contact sheets
-  Shared/     OpenLatentIntent (used by the app and the control extension)
-  LatentControls/  iOS 18 Control Center / Lock Screen control
-  UI/         CameraScreen, Viewfinder, FilmStrip, ExposureDial, ControlDeck (roll, shutter, lenses), RollView, PhotoPager, FilmPicker, SettingsView
-```
-
-Pipeline (`Film/Darkroom.swift`), all from scene-linear light: crop → exposure → highlight mask → 64³ LUT
-(colour in linear, then per-channel log-exposure S-curves = the film's characteristic curve, lifted/tinted black,
-cream white; covers +5.5 stops) → halation → bloom → softness → chromatic aberration → flare → vignette → grain
-→ (date stamp / frame) → JPEG with original EXIF. Debug builds accept `-demoInput` to develop every image in the
-app's Documents/DemoInput on every stock.
-
-## Run
-
-Open `Latent.xcodeproj` in Xcode, pick your team under Signing, the bundle ID is `dev.latentcam.app11da0f` (change if you like), and run
-on an iPhone (iOS 17+). On the Simulator there is no camera, so the viewfinder shows a generated test scene and the
-shutter develops it. To develop that scene on every stock at launch (Debug builds only), pass the launch argument `-demoRoll`.
-
-Command line, without changing `xcode-select`:
+Run the tests:
 
 ```bash
-DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -project Latent.xcodeproj -scheme Latent -destination 'platform=iOS Simulator,name=iPhone 16 Pro' -derivedDataPath build/DerivedData build
+xcodebuild test -project Latent.xcodeproj -scheme Latent -destination 'platform=iOS Simulator,name=iPhone 16 Pro'
 ```
+
+`install-when-ready.sh` installs a build over Wi-Fi. Put your phone's device ID in a file named `.device` first (`xcrun devicectl list devices` shows it).
+
+</details>
+
+## Credits
+
+- [mood.camera](https://mood.camera) by Alex Fox inspired the idea of a camera with no live preview. Caramel's code, film looks and artwork are its own.
+- Film data: Kodak Alaris datasheet E-7022. The matched film and digital scenes are from [gold200-dataset](https://github.com/DhaliwalX/gold200-dataset) by DhaliwalX (CC BY-SA 4.0). The grain texture is made from [Gold 200 scans](https://www.optik-oldschool.com/blogs/blog/kodak-gold-200-35mm-vs-120) shared by Optik Oldschool. Memory is fitted to Fujifilm's published F-Log2 LUTs.
+- I built Caramel with Claude (Anthropic) as a coding partner. Commits it helped with list it as co-author.
+
+Caramel is a personal project and isn't affiliated with Kodak or Fujifilm.
