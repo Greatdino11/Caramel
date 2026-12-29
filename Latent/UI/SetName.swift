@@ -5,7 +5,7 @@ struct SetName: View {
     let film: FilmStock
     /// Set, or not yet. Change it to have the name struck.
     var shown: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var reduceMotion: Bool { Motion.isReduced }
 
     var body: some View {
         let name = film.name

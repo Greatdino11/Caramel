@@ -3,8 +3,10 @@
 #   tools/redevelop.sh <stock id, or - for each frame's own> <frame> [frame ...]
 # Frames are the 13-digit names in Documents/Roll. Negatives and settings are kept; Photos copies update the next
 # time Latent is opened normally.
+# The version people get can't do this. Build the phone's with it first, only for as long as it's needed:
+#   xcodebuild ... 'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) DEVTOOLS' build
 set -e
-[ $# -ge 2 ] || { sed -n '2,5p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,7p' "$0"; exit 2; }
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 D=${LATENT_DEVICE:-$(sed -n 's/^DEVICE=//p' "${0:A:h}/../install-when-ready.sh")}; A=dev.latentcam.app11da0f; RUN=$(date +%s)
 [ "$1" = - ] && STOCK=() || STOCK=("-stock=$1"); shift

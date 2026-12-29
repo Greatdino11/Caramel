@@ -2,8 +2,8 @@
 
     uv run --with pillow python3 tools/readme_images.py SHOTS PRINTS
 
-SHOTS holds camera.png, develop.png and roll.png (`xcrun simctl io booted screenshot`); pass "-" to keep docs/app.png.
-PRINTS holds one square photo developed on every film, named <place in the app's film list>_<film id>.jpg.
+SHOTS holds camera.png, develop.png and crop.png (`xcrun simctl io booted screenshot`); pass "-" to keep docs/app.png.
+PRINTS holds one square photo developed on every film, named <place in the app's film list>_<film id>.jpg; pass "-" to keep the other three.
 Writes docs/app.png, docs/films.jpg, docs/gold.jpg and docs/stocks.jpg.
 """
 import sys
@@ -17,7 +17,7 @@ BG, INK, DIM, AMBER = (18, 18, 20), (235, 235, 235), (140, 140, 145), (244, 164,
 
 
 def font(size: int, weight: str = "Regular") -> ImageFont.FreeTypeFont:
-    f = ImageFont.truetype("/System/Library/Fonts/SFNSMono.ttf", size)
+    f = ImageFont.truetype("/System/Library/Fonts/SFNS.ttf", size)
     f.set_variation_by_name(weight)
     return f
 
@@ -33,7 +33,7 @@ def rounded(img: Image.Image, radius: int) -> Image.Image:
 
 def phones() -> None:
     width, gap, rim, top = 560, 90, 12, 90
-    screens = [("camera.png", "Shoot"), ("develop.png", "Develop on any film"), ("roll.png", "Keep every negative")]
+    screens = [("camera.png", "Shoot"), ("develop.png", "Print it on another film"), ("crop.png", "Crop it again later")]
     height = round(2622 * width / 1206)
     W, H = 3 * width + 2 * gap + 2 * 140, height + top + 190
     canvas = Image.new("RGB", (W, H), BG)
@@ -103,9 +103,10 @@ def stocks() -> None:
 
 if shots.is_dir():
     phones()
-split()
-gold()
-stocks()
+if prints.is_dir():
+    split()
+    gold()
+    stocks()
 for name in ("app.png", "films.jpg", "gold.jpg", "stocks.jpg"):
     with Image.open(OUT / name) as im:
         print(name, im.size, f"{(OUT / name).stat().st_size / 1e6:.1f} MB")

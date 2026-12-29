@@ -29,7 +29,7 @@ enum LatentGesture: String, CaseIterable, Identifiable {
         case .lock: "Hold the view. Tap to let go"
         case .split: "Tap with two fingers, then drag either mark"
         case .pinch: "Pinch the view"
-        case .dial: "Turn the dial"
+        case .dial: "Press Exposure, then turn the dial"
         case .compare: "Swipe up on the films"
         case .plain: "Hold the photo"
         case .close: "Pull it down"

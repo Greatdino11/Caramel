@@ -12,7 +12,7 @@ final class PhotosQueueTests: XCTestCase {
     private final class Library {
         struct Photo { let print: Data; let original: Data?; let location: CLLocation?; let date: Date }
         var photos: [String: Photo] = [:]
-        var refused = false
+        var refused = false, undecided = false, asked = 0
         var failure: Error?
         /// Photos makes the photo, but the app never hears back.
         var closesAfterMaking = false
@@ -28,7 +28,7 @@ final class PhotosQueueTests: XCTestCase {
 
         var door: PhotosDoor {
             PhotosDoor(isRefused: { self.refused },
-                       authorize: { if self.refused { throw PhotoLibrary.Failure.denied } },
+                       authorize: { self.asked += 1; self.undecided = false; if self.refused { throw PhotoLibrary.Failure.denied } },
                        add: { print, original, _, location, date, expect in
                            self.tries += 1
                            if let failure = self.failure { throw failure }
@@ -55,7 +55,7 @@ final class PhotosQueueTests: XCTestCase {
                            found.forEach { self.photos[$0] = nil }
                            return found
                        },
-                       cloudNames: { _ in [:] }, find: { _ in [:] })
+                       cloudNames: { _ in [:] }, find: { _ in [:] }, isUndecided: { self.undecided })
         }
     }
 
@@ -97,6 +97,20 @@ final class PhotosQueueTests: XCTestCase {
         await app.developKeptShots()
     }
     private func link(_ app: AppModel) -> String? { app.roll.item(id: base).flatMap { app.roll.photosID(for: $0) } }
+
+    /// The camera says why before iOS asks; until then the photo is on the roll, and noted.
+    func testPhotosIsExplainedBeforeIOSAsks() async throws {
+        library.undecided = true
+        let app = openApp(), shot = Task { try await takeShot(app) }
+        for _ in 0..<1000 where !app.explainPhotos { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(app.explainPhotos)
+        XCTAssertEqual(library.asked, 0); XCTAssertNotNil(app.roll.item(id: base)); XCTAssertFalse(owedFiles.isEmpty)
+        app.photosExplained()
+        try await shot.value
+        XCTAssertFalse(app.explainPhotos); XCTAssertEqual(library.asked, 1); XCTAssertEqual(link(app), "PHOTO-1"); XCTAssertEqual(owedFiles, [])
+        try await takeShot(app, base: "1800000000200")
+        XCTAssertFalse(app.explainPhotos, "only the first time"); XCTAssertEqual(library.photos.count, 2)
+    }
 
     func testSavedShotIsLinkedAndNothingIsOwed() async throws {
         let app = openApp()

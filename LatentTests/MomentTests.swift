@@ -8,21 +8,33 @@ final class MomentTests: XCTestCase {
 
     // MARK: the full-screen reveal's setting
 
-    func testRevealIsOnForSomeoneNewAndStaysOn() throws {
+    func testSomeoneNewSeesOnlyTheFirstPhotoFullScreen() throws {
         let d = try XCTUnwrap(UserDefaults(suiteName: "moment"))
         d.removePersistentDomain(forName: "moment")
-        XCTAssertTrue(Preferences.bigReveal(in: d, isNew: true))
-        XCTAssertTrue(Preferences.bigReveal(in: d, isNew: false))               // the next launch: they've been through the introduction
-        d.set(false, forKey: "bigReveal")
-        XCTAssertFalse(Preferences.bigReveal(in: d, isNew: true))               // turned off by hand
+        XCTAssertFalse(Preferences.bigReveal(in: d))
+        XCTAssertTrue(Preferences.firstReveal(in: d, isNew: true))
+        XCTAssertTrue(Preferences.firstReveal(in: d, isNew: false))              // the next launch: they've been through the introduction
+    }
+
+    func testTurningTheRevealOffTurnsOffTheFirstToo() {
+        let d = UserDefaults.standard, was = ["bigReveal", "firstReveal"].map { ($0, d.object(forKey: $0)) }
+        defer { for (key, value) in was { d.set(value, forKey: key) } }
+        d.set(false, forKey: "bigReveal"); d.set(true, forKey: "firstReveal")
+        let prefs = Preferences()
+        XCTAssertTrue(prefs.reveals(first: true)); XCTAssertFalse(prefs.reveals(first: false))
+        prefs.bigReveal = true
+        XCTAssertTrue(prefs.reveals(first: false))
+        prefs.bigReveal = false
+        XCTAssertFalse(prefs.reveals(first: true))
     }
 
     func testRevealIsLeftAloneForSomeoneWithPhotos() throws {
         let d = try XCTUnwrap(UserDefaults(suiteName: "moment"))
         d.removePersistentDomain(forName: "moment")
-        XCTAssertFalse(Preferences.bigReveal(in: d, isNew: false))              // never chose: off, as it was
+        XCTAssertFalse(Preferences.bigReveal(in: d))              // never chose: off, as it was
+        XCTAssertFalse(Preferences.firstReveal(in: d, isNew: false))
         d.set(true, forKey: "bigReveal")
-        XCTAssertTrue(Preferences.bigReveal(in: d, isNew: false))               // chose it
+        XCTAssertTrue(Preferences.bigReveal(in: d))               // chose it
     }
 
     // MARK: developing

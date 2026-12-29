@@ -14,7 +14,7 @@ enum Feel: CaseIterable {
     case shutter, open, closed
     case advance
     case third, thirdFast, whole, rest, stop
-    case selection, lift, land, refused, success
+    case selection, lift, land, caught, level, refused, success
     case developing, developed
 
     var knocks: [Knock] {
@@ -35,6 +35,10 @@ enum Feel: CaseIterable {
         case .selection: [Knock(strength: 0.42, sharp: 0.6)]
         case .lift: [Knock(strength: 0.6, sharp: 0.5)]
         case .land: [Knock(strength: 0.65, sharp: 0.3), Knock(at: 0.055, strength: 0.2, sharp: 0.15)]
+        // Light and round: something small dropping into its place.
+        case .caught: [Knock(strength: 0.3, sharp: 0.2)]
+        // Only just there: it comes by itself, however often the hand passes level.
+        case .level: [Knock(strength: 0.28, sharp: 0.6)]
         // A catch that won't give; and one that does.
         case .refused: [Knock(strength: 0.65, sharp: 0.35), Knock(at: 0.09, strength: 0.65, sharp: 0.35)]
         case .success: [Knock(strength: 0.4, sharp: 0.4), Knock(at: 0.12, strength: 0.75, sharp: 0.65)]
@@ -54,7 +58,7 @@ enum Feel: CaseIterable {
     }
 
     /// Answers to a finger are worth nothing late. These have their own time.
-    var canWait: Bool { self == .advance || self == .developing || self == .developed || self == .success || self == .closed }
+    var canWait: Bool { self == .advance || self == .developing || self == .developed || self == .success || self == .closed || self == .caught }
 }
 
 /// The film winding on: the lever takes hold, the ratchet runs faster and faster under the thumb, the film stops it dead, the lever springs home.

@@ -4,6 +4,8 @@ import Foundation
 struct FrameEdit: Codable, Equatable {
     var stockID: String
     var strength, push, cropShift: Double
+    /// Nil: only `cropShift`. Use `framing`.
+    var crop: FreeCrop?
     var aspect: AspectRatio?
     var dateStamp: Bool, border: FrameStyle
     var leak: Double, dust: Bool
@@ -14,7 +16,7 @@ struct FrameEdit: Codable, Equatable {
     /// How a frame is printed now. `blur`: for a frame that hasn't had any.
     init(stockID: String, recipe r: DevelopOptions, blur standard: Double) {
         self.stockID = stockID
-        strength = r.strength ?? 1; push = r.pushPull ?? 0; cropShift = r.cropShift ?? 0
+        strength = r.strength ?? 1; push = r.pushPull ?? 0; cropShift = r.crop == nil ? r.cropShift ?? 0 : 0; crop = r.crop
         aspect = r.aspect
         dateStamp = r.dateStamp; border = r.frame
         leak = r.lightLeak ?? 0; dust = r.dust ?? false
@@ -23,12 +25,21 @@ struct FrameEdit: Codable, Equatable {
         expired = r.expired ?? 0; crisp = r.crisp ?? false; scanner = r.scanner
     }
 
+    /// Where and how it's cut from the negative, within its shape. One that's only been slid one way stays as such crops always were.
+    var framing: FreeCrop {
+        get { crop ?? FreeCrop(x: cropShift, y: cropShift) }
+        set {
+            let plain = newValue == FreeCrop(x: newValue.x, y: newValue.x)
+            crop = plain ? nil : newValue; cropShift = plain ? newValue.x : 0
+        }
+    }
+
     /// Before a frame's own have been read.
     static let blank = FrameEdit(stockID: "", recipe: DevelopOptions(), blur: 0.6)
 
     func write(to o: inout DevelopOptions) {
         o.strength = strength; o.pushPull = push; o.aspect = aspect; o.dateStamp = dateStamp; o.frame = border
-        o.cropShift = cropShift == 0 ? nil : cropShift
+        o.cropShift = cropShift == 0 ? nil : cropShift; o.crop = crop
         o.lightLeak = leak > 0 ? leak : nil; o.dust = dust ? true : nil
         o.portraitLens = lens; o.blurAmount = blur; o.focusDepth = focus
         o.grainAmount = grain; o.halation = halation; o.flareAmount = flare

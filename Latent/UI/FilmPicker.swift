@@ -8,16 +8,24 @@ struct FilmPicker: View {
     let current: String
     /// The photo a film is being chosen for. Nil: it's for the next photos, shown on the newest one.
     var photo: RollItem?
+    /// How it's put away, when it isn't a sheet.
+    var close: (() -> Void)?
+    /// Whether it's scrolled to the top; whether a film is being held up.
+    var atTop: (Bool) -> Void = { _ in }, holding: (Bool) -> Void = { _ in }
+    /// Not now: nothing is printed for it. Whether it's in sight; until it is there's no hurry.
+    var waiting = false, inSight = true
+    /// The boxes that are on their way to its places, or from them: until they're there, the places are empty.
+    var board: FilmsBoard?
+    var empty = false
+    /// The heading, and what's written under the films, come once there's something to read them for.
+    var heading = true, words = true
     let choose: (String) -> Void
 
     @State private var samples = FilmSamples()
     @State private var back = 0                 // how many photos back the sample is
     @State private var held: HeldFilm?
-    /// The film whose box in the strip this closes into.
-    @State private var home: String?
     /// They've held one up before, and know that they can.
     @AppStorage("heldAFilm") private var knowsHolding = false
-    @State private var hinted = false
     @ScaledMetric(relativeTo: .caption) private var cardWidth = 150.0
 
     private var films: [FilmStock] {
@@ -25,44 +33,59 @@ struct FilmPicker: View {
     }
     private var subjects: [RollItem] { photo.map { [$0] } ?? Array(model.roll.items.lazy.filter(\.hasNegative).prefix(12)) }
 
+    @State private var room: CGFloat = 0
+    /// Always two side by side, however large the type is: that's what comparing is.
+    private var least: CGFloat { min(cardWidth, room > 0 ? ((room - Space.m) / 2).rounded(.down) : 180) }
+    private var endsWide: Bool { Int((room + Space.m) / (least + Space.m)) == 2 && films.count % 2 == 1 }
+
+    /// The page of the camera (`FilmsDrawer`) has its own ground.
+    private struct OwnSheet: ViewModifier {
+        let own: Bool
+        func body(content: Content) -> some View { if own { content.asSheet() } else { content } }
+    }
+
     var body: some View {
         let subjects = subjects
         let subject = subjects.isEmpty ? nil : subjects[back % subjects.count]
         ScrollView {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: min(cardWidth, 330)), spacing: Space.m, alignment: .top)], alignment: .leading, spacing: Space.l) {
-                ForEach(Array(films.enumerated()), id: \.element.id) { n, film in card(film, order: n, subject: subject) }
+            let films = Array(films.enumerated()), last = endsWide ? films.last : nil
+            VStack(alignment: .leading, spacing: Space.l) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: least), spacing: Space.m, alignment: .top)], alignment: .leading, spacing: Space.l) {
+                    ForEach(last == nil ? films : films.dropLast(), id: \.element.id) { n, film in card(film, order: n, subject: subject) }
+                }
+                // Two by two, the odd one out gets the whole of the last row.
+                if let last { card(last.element, order: last.offset, subject: subject, wide: true) }
             }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { room = $0 }
             .padding(.horizontal, Space.edge)
             .padding(.bottom, 40)
         }
-        .underBar { header(subjects) }
-        .overlay(alignment: .bottom) {
-            if !knowsHolding, !hinted {
-                Text("Hold a film to see it large").font(Theme.small).foregroundStyle(.primary).multilineTextAlignment(.center)
-                    .padding(.horizontal, Space.l).padding(.vertical, Space.m).floating()
-                    .padding(.bottom, Space.s).transition(.opacity).allowsHitTesting(false)
-                    .task { try? await Task.sleep(for: .seconds(5)); withAnimation(Motion.fade) { hinted = true } }
-            }
-        }
+        .whenAtTop(atTop)
+        .underBar { header(subjects).opacity(heading ? 1 : 0).offset(y: heading || Motion.isReduced ? 0 : 10).animation(.easeOut(duration: heading ? 0.18 : 0.08), value: heading) }
         .coordinateSpace(.named(Self.space))
         .overlay { if let held { HeldFilmView(held: held, samples: samples, subject: subject, recipe: subject.map(model.roll.recipe)) } }
-        .background(Theme.body)
+        .background(Theme.sheet)
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
-        .presentationBackground(Theme.body)
-        .presentationCornerRadius(Radius.sheet)
+        .modifier(OwnSheet(own: close == nil))
         .interactiveDismissDisabled(held != nil)
         .preferredColorScheme(.dark)
-        .closingInto(photo == nil ? home ?? current : nil)
+        .onChange(of: held != nil) { holding(held != nil) }
+        .onChange(of: samples.pictures.count, initial: true) { board?.pictures = samples.pictures }
     }
 
     static let space = "films"
+    private struct Wanted: Equatable { let photo: String?, waiting: Bool }
 
-    private func card(_ film: FilmStock, order: Int, subject: RollItem?) -> some View {
-        FilmCard(film: film, samples: samples, on: film.id == current, away: held?.id == film.id,
+    private func card(_ film: FilmStock, order: Int, subject: RollItem?, wide: Bool = false) -> some View {
+        FilmCard(film: film, samples: samples, on: film.id == current, wide: wide, away: held?.id == film.id, empty: empty, words: words, placed: { [board] in board?.cards[film.id] = $0 },
                  hold: { hold(film, from: $0) }, letGo: letGo, choose: { pick(film.id) })
-            .task(id: subject?.id) {
-                await samples.print(film, on: subject, recipe: subject.map(model.roll.recipe), strength: 1, order: order)
+            .task(id: Wanted(photo: subject?.id, waiting: waiting)) {
+                let recipe = subject.map(model.roll.recipe)
+                guard !samples.recall(film, on: subject, recipe: recipe, strength: 1), !waiting else { return }
+                // Ahead of time, but only if the camera is left alone for a moment.
+                if !inSight { try? await Task.sleep(for: .seconds(1)); if Task.isCancelled { return } }
+                await samples.print(film, on: subject, recipe: recipe, strength: 1, order: order)
             }
     }
 
@@ -74,13 +97,13 @@ struct FilmPicker: View {
         withAnimation(Motion.fade) { knowsHolding = true }
         held = HeldFilm(film: film, from: frame)
         // The next turn, so that it's drawn where it lives first.
-        Task { if held?.id == id, held?.leaving == false { withAnimation(Motion.isReduced ? Motion.fade : Motion.hero) { held?.up = true } } }
+        Task { if held?.id == id, held?.leaving == false { withAnimation(Motion.isReduced ? Motion.fade : Motion.glide) { held?.up = true } } }
     }
 
     private func letGo() {
         guard let id = held?.id else { return }
         held?.leaving = true
-        withAnimation(Motion.isReduced ? Motion.fade : Motion.hero) { held?.up = false } completion: { if held?.id == id, held?.leaving == true { held = nil } }
+        withAnimation(Motion.isReduced ? Motion.fade : Motion.glide) { held?.up = false } completion: { if held?.id == id, held?.leaving == true { held = nil } }
     }
 
     // MARK: pieces
@@ -90,6 +113,7 @@ struct FilmPicker: View {
             Text("Compare films").font(Theme.title).foregroundStyle(Theme.label).accessibilityAddTraits(.isHeader)
             Text(photo != nil ? "On this photo" : subjects.isEmpty ? "On a test picture" : back % subjects.count == 0 ? "On your latest photo" : "On an earlier photo")
                 .font(Theme.note).foregroundStyle(Theme.soft).contentTransition(.opacity)
+            if !knowsHolding { Text("Hold a film to see it large").font(Theme.note).foregroundStyle(Theme.soft).transition(.opacity) }
         }
         // Side by side, or under each other where the type is too large for that.
         return ViewThatFits(in: .horizontal) {
@@ -98,7 +122,7 @@ struct FilmPicker: View {
             VStack(alignment: .leading, spacing: Space.s) { words; GlassGroup { VStack(alignment: .leading, spacing: Space.s) { headerButtons(subjects) } } }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, Space.edge).padding(.top, 22).padding(.bottom, Space.s)
+        .padding(.horizontal, Space.edge).padding(.top, 22).padding(.bottom, Space.m)
     }
 
     @ViewBuilder private func headerButtons(_ subjects: [RollItem]) -> some View {
@@ -111,9 +135,8 @@ struct FilmPicker: View {
 
     private func pick(_ id: String) {
         Feedback.selection()
-        home = id
         choose(id)
-        dismiss()
+        if let close { close() } else { dismiss() }
     }
 }
 
@@ -124,19 +147,14 @@ extension View {
             safeAreaBar(edge: .top, spacing: 0) {
                 bar().background {
                     // The soft edge alone has let go by the title: it couldn't be read over a photo.
-                    LinearGradient(stops: [.init(color: Theme.body.opacity(0.96), location: 0), .init(color: Theme.body.opacity(0.93), location: 0.9), .init(color: Theme.body.opacity(0), location: 1)],
+                    LinearGradient(stops: [.init(color: Theme.sheet.opacity(0.96), location: 0), .init(color: Theme.sheet.opacity(0.93), location: 0.9), .init(color: Theme.sheet.opacity(0), location: 1)],
                                    startPoint: .top, endPoint: .bottom)
                         .ignoresSafeArea(edges: .top).allowsHitTesting(false)
                 }
             }
             .scrollEdgeEffectStyle(.soft, for: .all)
         }
-        else { safeAreaInset(edge: .top, spacing: 0) { bar().background(Theme.body).overlay(alignment: .bottom) { Theme.line.frame(height: 0.5) } } }
-    }
-
-    /// The page shrinks back into this film's box in the strip.
-    @ViewBuilder fileprivate func closingInto(_ film: String?) -> some View {
-        if #available(iOS 18, *), let film, let space = FilmPlaces.strip { navigationTransition(.zoom(sourceID: film, in: space)) } else { self }
+        else { safeAreaInset(edge: .top, spacing: 0) { bar().background(Theme.sheet).overlay(alignment: .bottom) { Theme.line.frame(height: 0.5) } } }
     }
 }
 
@@ -154,18 +172,8 @@ private struct HeaderButton: View {
             .floating()
             .fingertip()
         }
-        .buttonStyle(.press)
+        .buttonStyle(.press(.key))
         .accessibilityLabel(spoken)
-    }
-}
-
-private struct OnBadge: View {
-    var body: some View {
-        Label("On", systemImage: "checkmark").font(Theme.small).labelStyle(TightLabel()).foregroundStyle(Theme.cocoa)
-            .padding(.horizontal, Space.s).padding(.vertical, Space.xs).background(Theme.caramel, in: Capsule())
-    }
-    private struct TightLabel: LabelStyle {
-        func makeBody(configuration: Configuration) -> some View { HStack(spacing: 3) { configuration.icon; configuration.title } }
     }
 }
 
@@ -176,8 +184,14 @@ private struct FilmCard: View {
     let film: FilmStock
     let samples: FilmSamples
     let on: Bool
+    /// As wide as two.
+    var wide = false
     /// Held up close: its place here is empty.
     let away: Bool
+    /// Its box is on the way to it, or back.
+    var empty = false
+    var words = true
+    var placed: (CGRect) -> Void = { _ in }
     let hold: (CGRect) -> Void, letGo: () -> Void, choose: () -> Void
 
     @State private var frame = FrameBox()
@@ -189,17 +203,16 @@ private struct FilmCard: View {
         let shape = RoundedRectangle(cornerRadius: Radius.m, style: .continuous)
         Button { if !looked { choose() } } label: {
             VStack(alignment: .leading, spacing: Space.xs) {
-                Color.clear.aspectRatio(1, contentMode: .fit)
+                Color.clear.aspectRatio(wide ? 2 : 1, contentMode: .fit)
                     .overlay {
                         FilmPicture(film: film, samples: samples).opacity(away ? 0 : 1)
                     }
                     .background(Theme.panel)
                     .clipShape(shape)
-                    .overlay(shape.strokeBorder(on ? Theme.caramel : .clear, lineWidth: 2.5))
-                    .overlay(alignment: .topLeading) {
-                        if on { OnBadge().padding(Space.s) }
-                    }
-                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(FilmPicker.space)) } action: { [frame] in frame.rect = $0 }
+                    .chosenRing(on, radius: Radius.m)
+                    .opacity(empty ? 0 : 1)
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(FilmPicker.space)) } action: { [frame, placed] in frame.rect = $0; placed($0) }
+                Group {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(film.name).font(Theme.heading).foregroundStyle(on ? Theme.caramel : Theme.label).multilineTextAlignment(.leading)
                     Text(verbatim: "\(film.iso)").font(Theme.value).foregroundStyle(Theme.soft)
@@ -207,6 +220,9 @@ private struct FilmCard: View {
                 .padding(.top, Space.xs)
                 Text(film.gist).font(Theme.note).foregroundStyle(Theme.soft)
                     .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                }
+                .opacity(words ? 1 : 0).offset(y: words || Motion.isReduced ? 0 : 6)
+                .animation(.easeOut(duration: words ? 0.18 : 0.08), value: words)
             }
             .contentShape(Rectangle())
         }
@@ -244,35 +260,48 @@ private struct FilmCard: View {
     private struct HeldStyle: ButtonStyle {
         let pressed: (Bool) -> Void
         func makeBody(configuration: Configuration) -> some View {
-            configuration.label
-                .scaleEffect(configuration.isPressed && !Motion.isReduced ? 0.97 : 1)
-                .animation(Motion.press, value: configuration.isPressed)
+            Pressing(pressed: configuration.isPressed) { configuration.label.modifier(Touched(down: $0, touch: .print)) }
                 .onChange(of: configuration.isPressed) { _, down in pressed(down) }
         }
     }
 }
 
 /// The film's picture, or its box until that's been made. Only this watches the pictures come in.
-private struct FilmPicture: View {
+struct FilmPicture: View {
     let film: FilmStock
     let samples: FilmSamples
 
     var body: some View {
         let picture = samples.pictures[film.id]
+        // The mark is gone before the picture comes up, and the picture before the mark is back: never one through the other.
         ZStack {
-            UnprintedFilm(film: film)
-            if let picture { Image(uiImage: picture).resizable().scaledToFill().transition(.opacity) }
+            Color(FilmFace.of(film).ground * UnprintedFilm.shade)
+            UnprintedFilm(film: film).opacity(picture == nil && samples.plain == nil ? 1 : 0).animation(picture == nil ? .easeOut(duration: 0.12).delay(0.08) : Motion.swapOut, value: picture == nil)
+            if let plain = samples.plain {
+                Self.fill(plain).overlay(.black.opacity(0.6))
+                    .transition(.opacity.animation(Motion.swapIn))
+            }
+            if let picture {
+                Self.fill(picture)
+                    .transition(.asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.28).delay(0.07)), removal: .opacity.animation(Motion.swapOut)))
+            }
         }
-        .animation(.easeOut(duration: 0.4), value: picture == nil)
+        .animation(.easeOut(duration: 0.28), value: picture == nil)
+    }
+
+    /// Each fills the tile by itself: sized together, a tall one under it made the other larger.
+    private static func fill(_ image: UIImage) -> some View {
+        Color.clear.overlay { Image(uiImage: image).resizable().scaledToFill() }.clipped()
     }
 }
 
 /// Until its picture is made: the film's box, in the shade.
-private struct UnprintedFilm: View {
+struct UnprintedFilm: View {
     let film: FilmStock
+    static let shade = 0.4
     var body: some View {
         Canvas { [face = FilmFace.of(film)] c, s in
-            let k = 0.4, side = s.height * 0.6
+            let k = Self.shade, side = s.height * 0.6
             c.fill(Path(CGRect(origin: .zero, size: s)), with: .color(Color(face.ground * k)))
             face.mark.draw(in: CGRect(x: s.width - side, y: s.height - side, width: side, height: side), colours: face.colours.map { $0 * k },
                            ground: face.ground * k, &c)
@@ -342,21 +371,46 @@ private struct HeldFilmView: View {
 @MainActor @Observable
 final class FilmSamples {
     private(set) var pictures: [String: UIImage] = [:]
+    /// The photo as it is, in the shade until it's there on each film.
+    private(set) var plain: UIImage?
     @ObservationIgnored private var shown: String?
     @ObservationIgnored private var scene: Task<CIImage, Error>?
     @ObservationIgnored private var line: [(order: Int, go: CheckedContinuation<Void, Never>)] = []
     @ObservationIgnored private var printing = false
     private static let kept: NSCache<NSString, UIImage> = { let c = NSCache<NSString, UIImage>(); c.countLimit = 90; return c }()
 
+    private func key(_ film: FilmStock, _ subject: String, _ options: DevelopOptions) -> NSString {
+        let settings = JSONEncoder(); settings.outputFormatting = .sortedKeys
+        // Kept only while the app runs, and what a film is doesn't change in that time: its name says enough.
+        return "\(subject)|\(film.id)|\((try? settings.encode(options))?.base64EncodedString() ?? "")" as NSString
+    }
+
+    /// Another photo: the last one's pictures go, and this one stands in for its own.
+    func wait(for photo: RollItem, plain image: UIImage?) {
+        start(photo.id)
+        plain = image
+    }
+
+    private func start(_ subject: String) {
+        guard shown != subject else { return }
+        shown = subject; scene = nil; pictures = [:]; plain = nil
+    }
+
+    /// The film's picture if it's been made before. Says whether it was.
+    func recall(_ film: FilmStock, on photo: RollItem?, recipe: DevelopOptions?, strength: Double) -> Bool {
+        let subject = photo?.id ?? "test"
+        guard let ready = Self.kept.object(forKey: key(film, subject, Darkroom.sampleOptions(recipe, film: film, strength: strength))) else { return false }
+        start(subject)
+        pictures[film.id] = ready
+        return true
+    }
+
     /// - Parameter order: the film's place on the page. They're printed one at a time, the uppermost first.
     func print(_ film: FilmStock, on photo: RollItem?, recipe: DevelopOptions?, strength: Double, order: Int = 0) async {
         let subject = photo?.id ?? "test"
-        if shown != subject {
-            shown = subject; scene = nil; pictures = [:]
-        }
+        start(subject)
         let options = Darkroom.sampleOptions(recipe, film: film, strength: strength)
-        let settings = JSONEncoder(); settings.outputFormatting = .sortedKeys
-        let key = "\(subject)|\(LUT.cacheKey(film, expandSDR: false))|\((try? settings.encode(options))?.base64EncodedString() ?? "")" as NSString
+        let key = key(film, subject, options)
         if let ready = Self.kept.object(forKey: key) { pictures[film.id] = ready; return }
         await turn(order)
         defer { next() }

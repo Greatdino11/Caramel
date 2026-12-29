@@ -73,6 +73,8 @@ final class AppModel {
     /// Every photo that's still to come up.
     var stillToCome: Int { developingCount + keptLeft }
     private(set) var shutterTick = 0
+    /// Counts the frames that have been exposed: up at the press, or at the end of a long exposure.
+    private(set) var exposed = 0
     /// The most recently developed frame, used to play the reveal on the roll thumbnail.
     private(set) var lastDeveloped: RollItem?
     /// A freshly developed frame waiting for its full-screen reveal.
@@ -142,8 +144,10 @@ final class AppModel {
             await recoverLostPrints()           // then updates Photos too
             await findImportedPhotos()
         }
+        #if DEBUG || DEVTOOLS
         Task { await importDebugFiles() }
         Task { await redevelopFromMac() }
+        #endif
         let styles = prefs.stylesInPhotos
         Task { await Darkroom.shared.setStylesInPhotos(styles) }
         orientation.start()
@@ -164,7 +168,8 @@ final class AppModel {
         // The roll was opened before the camera got to every press; or it's a quick look at the roll and back: it's still running.
         camera.setRunning(live || (isActive && toTake > 0), stopAfter: isActive ? 3 : 0)
         location.setActive(live && prefs.saveLocation)
-        if live, prefs.showLevel { level.start() } else { level.stop() }
+        // The level, and the light on the caramel: that's left out when the battery is being saved.
+        if live, prefs.showLevel || (!Motion.isReduced && !ProcessInfo.processInfo.isLowPowerModeEnabled) { level.start() } else { level.stop() }
     }
 
     // MARK: capture
@@ -300,7 +305,7 @@ final class AppModel {
         let shutter = portrait ? 0 : prefs.shutter      // portrait captures normally (as its notice says)
         // Longer than one frame can expose: stack frames for the whole time.
         let long = shutter > camera.maxSingleExposure + 0.001
-        if long { exposingSeconds = shutter; exposing = 0 }
+        if long { exposingSeconds = shutter; exposing = 0 } else { exposed += 1 }
         hands.width = maxPending - 1
         hands.join(shot.base); line.join(shot.base)
         developingCount += 1; toTake += 1
@@ -318,7 +323,7 @@ final class AppModel {
                 errorMessage = isActive ? error.localizedDescription : "Caramel left the screen before the camera got to your last photo, so it wasn't taken."
             }
             Feedback.shutterClosed()
-            if long { exposing = nil }
+            if long { exposing = nil; if frame != nil { exposed += 1 } }
             toTake -= 1
             if toTake == 0, viewfinderCovered { updateSensors() }
 
@@ -398,7 +403,7 @@ final class AppModel {
         await shots.remove(shot.base)
         if !late, !line.hasAnyone(after: shot.base) {
             Feedback.advance()
-            if prefs.bigReveal, seenInRoll != item.id { reveal = item }
+            if prefs.reveals(first: FirstPhoto.isIt(item, on: roll)), seenInRoll != item.id { reveal = item }
         }
         return new
     }
@@ -425,6 +430,22 @@ final class AppModel {
 
     var photosIsOff: Bool { photos.isRefused() }
 
+    /// iOS is about to ask about Photos for the first time, for a photo that goes there by itself: the camera says why, and iOS asks after that.
+    private(set) var explainPhotos = false
+    @ObservationIgnored private var untilExplained: [CheckedContinuation<Void, Never>] = []
+
+    private func explainPhotosFirst() async {
+        explainPhotos = true
+        await withCheckedContinuation { untilExplained.append($0) }
+    }
+
+    func photosExplained() {
+        explainPhotos = false
+        let waiting = untilExplained
+        untilExplained = []
+        for one in waiting { one.resume() }
+    }
+
     /// Notes on disk that a frame has to reach Photos. `copy` is the one made for Photos (Styles can be changed there; a
     /// portrait can be re-focused); it isn't used when the original goes underneath the print.
     private func owe(_ item: RollItem, copy: Data?, original: Data?, location: CLLocation?, date: Date) async -> OwedFrame {
@@ -445,6 +466,7 @@ final class AppModel {
         let time = ExtraTime("Save to Photos")
         defer { time.end() }
 
+        if photos.isUndecided() { await explainPhotosFirst() }
         try await photos.authorize()
         guard let item = roll.item(id: base), roll.photosID(for: item) == nil else { await owed.remove(base); return false }
         let made = roll.printMade(item)
@@ -777,7 +799,7 @@ final class AppModel {
         pano?.capturing = true                     // stitching: shots stay until it works
         let stock = prefs.film
         var options = currentOptions(for: stock)
-        options.aspect = nil; options.cropShift = nil; options.portraitLens = nil
+        options.aspect = nil; options.cropShift = nil; options.crop = nil; options.portraitLens = nil
         options.lightCast = taken.lightCast
         let shot = newShot(stock: stock, options: options, saveToPhotos: prefs.saveToPhotos, keepOriginal: false)
         developingCount += 1
@@ -1147,7 +1169,34 @@ final class AppModel {
         guard let change = pendingEdits[id]?.last else { return Task { try await undoEdit(id) } }
         change.task.cancel()
         finished(change, id)
-        return Task { await change.task.value ? try await undoEdit(id) : "Undone." }      // true: it had just got through
+        return Task { await change.task.value ? try await undoEdit(id) : "Undone" }      // true: it had just got through
+    }
+
+    /// Keeps a film that was tried on a photo. If the photo has had that very print before, it gets it back; otherwise it's developed.
+    /// Its value: what went wrong, if anything did.
+    @discardableResult
+    func keepFilm(_ edit: FrameEdit, on id: String) -> Task<String?, Never> {
+        guard let item = roll.item(id: id), !edit.prints(like: latestEdit(for: item)) else { return Task { nil } }
+        func settings(_ stock: String, _ recipe: DevelopOptions) -> FrameEdit { FrameEdit(stockID: stock, recipe: recipe, blur: prefs.blurAmount) }
+        let back: (() async throws -> Void)?
+        if isDeveloping(id) {
+            // The print on the roll is still the one that's wanted: stop what was on its way.
+            back = edit.prints(like: settings(item.stockID, roll.recipe(for: item))) ? {
+                self.dropWaiting(id)
+                if self.isDeveloping(id) { _ = try await self.takeBack(id).value }
+            } : nil
+        } else {
+            back = roll.original(of: item).map { edit.prints(like: settings($0.stockID, $0.recipe)) } == true ? { try await self.backToOriginal(id) } : nil
+        }
+        guard let back else {
+            let change = self.edit(id, to: edit)
+            return Task { await change.task.value ? nil : change.said }
+        }
+        return Task {
+            do { try await back() } catch { return error.localizedDescription }
+            if frameOpen != id { flushPhotos([id]) }
+            return nil
+        }
     }
 
     /// Changes the app was closed on. Each is tried once more only, in case it's what closed it.
@@ -1189,7 +1238,7 @@ final class AppModel {
             self.edits[id]?.removeLast()
             self.roll.forget(before)
             if self.roll.photosID(for: now) != nil { self.roll.markPhotosStale(now) }
-            return "Undone."
+            return "Undone"
         }
     }
 
@@ -1235,6 +1284,14 @@ final class AppModel {
             if justChanged == changed { justChanged = nil }
         }
     }
+
+    /// The same for one photo's latest change.
+    func offerUndo(_ id: String, what: String) {
+        if let step = lastStep(id) { offerUndo(.init(steps: [id: step], what: what)) }
+    }
+
+    /// The photo has been opened: it has an Undo of its own.
+    func withdrawOffer(_ id: String) { if justChanged?.steps[id] != nil { justChanged = nil } }
 
     func undoChanged() async {
         guard let changed = justChanged else { return }
@@ -1301,7 +1358,7 @@ final class AppModel {
     func doubleExposureOptions(base: RollItem) -> DevelopOptions {
         var options = roll.recipe(for: base)
         options.date = Date()
-        options.cropShift = nil; options.portraitLens = nil; options.pushPull = nil
+        options.cropShift = nil; options.crop = nil; options.portraitLens = nil; options.pushPull = nil
         options.grainAmount = prefs.grainAmount; options.halation = prefs.halation; options.flareAmount = prefs.flareAmount
         return options
     }
@@ -1360,6 +1417,7 @@ final class AppModel {
 
     /// Frames whose print a re-develop deleted by mistake (fixed bug) are re-made from their negatives, on the stock
     /// saved with the frame or else the current one, so they come back on the roll and in Photos.
+    #if DEBUG || DEVTOOLS       // never in the version people get: see tools/redevelop.sh
     /// Test files copied into Documents/Debug/import from a Mac go straight to Photos (then are removed), to check
     /// how Photos treats a file — e.g. which Portrait files it lets you re-focus.
     func importDebugFiles() async {
@@ -1412,6 +1470,8 @@ final class AppModel {
         }
         note("finished"); show("Re-developed \(done) of \(ids.count)")
     }
+
+    #endif
 
     func recoverLostPrints() async {
         var recovered = 0

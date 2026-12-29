@@ -4,7 +4,7 @@ import SwiftUI
 /// or the button in the shutter's place puts it away at any moment, and it flies to the thumbnail.
 struct RevealView: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var reduceMotion: Bool { Motion.isReduced }
     let item: RollItem
     /// Takes the next photo, and puts this away.
     var shoot: () -> Void = {}
@@ -94,7 +94,7 @@ struct RevealView: View {
             }
         }
         .frame(width: max(1, size.width), height: max(1, size.height))
-        .clipShape(RoundedRectangle(cornerRadius: 3 + (Radius.m - 2 - 3) * home))
+        .clipShape(RoundedRectangle(cornerRadius: Radius.print + (Radius.m - 2 - Radius.print) * home))
         .rotationEffect(rest.angle)
         .rotationEffect(.degrees(dropped ? 7 : 0))
         .position(x: rest.centre.x + dx, y: rest.centre.y + dy)
@@ -122,15 +122,15 @@ struct RevealView: View {
 
     private var bar: some View {
         RollBottomBar {
-            ShareLink(item: item.url) { RoundIcon(systemName: "square.and.arrow.up") }
-                .buttonStyle(.press).accessibilityLabel("Share")
+            ShareLink(item: item.url) { RoundIcon(systemName: "square.and.arrow.up", title: "Share") }
+                .buttonStyle(.press(.key)).accessibilityLabel("Share")
                 .opacity(named ? 1 : 0).allowsHitTesting(named)
         } center: {
             // As on the roll, the way back to the camera takes no photo. But a finger that was already on its way to the shutter when this came up meant the shutter.
             if Date().timeIntervalSince(cameUp) < Self.tooSoon { shoot() } else { leave() }
         } trailing: {
-            Button { model.roll.photosID(for: item) == nil ? delete(everywhere: false) : (askDelete = true) } label: { RoundIcon(systemName: "trash") }
-                .buttonStyle(.press).accessibilityLabel("Delete")
+            Button { model.roll.photosID(for: item) == nil ? delete(everywhere: false) : (askDelete = true) } label: { RoundIcon(systemName: "trash", title: "Delete") }
+                .buttonStyle(.press(.key)).accessibilityLabel("Delete")
                 .confirmationDialog("Delete this photo?", isPresented: $askDelete, titleVisibility: .visible) {
                     Button("Delete from Caramel and Photos", role: .destructive) { delete(everywhere: true) }
                     Button("Delete from Caramel only", role: .destructive) { delete(everywhere: false) }
@@ -191,7 +191,7 @@ struct RevealView: View {
             .onEnded { g in
                 guard !leaving else { return }
                 if g.translation.height + Motion.coast(g.velocity.height) > 130 { leave(g.velocity) } else {
-                    withAnimation(Motion.move) { dx = 0; dy = 0 }
+                    withAnimation(Motion.glide) { dx = 0; dy = 0 }
                 }
             }
     }
@@ -213,7 +213,7 @@ struct RevealView: View {
         leaving = true
         withAnimation(.easeOut(duration: 0.26)) { dark = 0; lamp = 0 }
         withAnimation(spring(velocity.width, away.width - dx)) { dx = away.width }
-        withAnimation(Motion.hero) { home = 1 }
+        withAnimation(Motion.glide) { home = 1 }
         withAnimation(spring(velocity.height, away.height - dy)) { dy = away.height } completion: {
             if !unfinished { Feedback.land() }
             finish(id)
@@ -333,14 +333,14 @@ struct JustDeleted: View {
         ZStack(alignment: .top) {
             Color.clear.frame(height: 1).allowsHitTesting(false).accessibilityHidden(true)
             if let deleted {
-                Toast(text: deleted.bases.count == 1 ? "Photo deleted" : "\(deleted.bases.count) photos deleted", button: "Put back", hint: "Put back") {
+                Toast(text: RollWords.deleted(deleted.bases.count), button: "Undo", hint: "Undo delete") {
                     Feedback.land()
                     model.undoDelete()
                 }
             }
         }
         .padding(.top, model.notice == nil ? 102 : 158).padding(.horizontal, Space.l)      // where the camera's own messages come down
-        .animation(Motion.move, value: deleted)
-        .animation(Motion.move, value: model.notice == nil)
+        .animation(Motion.glide, value: deleted)
+        .animation(Motion.glide, value: model.notice == nil)
     }
 }

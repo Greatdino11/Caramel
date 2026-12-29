@@ -86,6 +86,8 @@ struct DevelopOptions: Codable {
     /// Where the crop sits along its free direction: −1 … 1 (nil/0 = centred). +1 is the top for a frame cropped
     /// top-to-bottom and the right for one cropped side-to-side. Only moves the frame — never zooms or rotates.
     var cropShift: Double? = nil
+    /// A crop that does: it's used instead of `cropShift`. nil: there's only that.
+    var crop: FreeCrop? = nil
     /// Develop large RAWs at full resolution (48MP) instead of ~12MP.
     var fullResolution: Bool? = nil
     /// Process Zero: one unmerged sensor frame, developed without noise reduction (its own noise is the grain).

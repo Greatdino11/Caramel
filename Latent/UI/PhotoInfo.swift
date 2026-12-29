@@ -37,7 +37,7 @@ struct PhotoFacts: Equatable {
 private struct SheetGlass: ViewModifier {
     let partial: Bool
     func body(content: Content) -> some View {
-        if #available(iOS 26, *), partial { content } else { content.presentationBackground(Theme.body).presentationCornerRadius(Radius.sheet) }
+        if #available(iOS 26, *), partial { content } else { content.asSheet() }
     }
 }
 

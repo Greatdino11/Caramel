@@ -449,6 +449,8 @@ final class RollStore {
         items = items   // refresh hasNegative in views
     }
 
+    /// The picture if it's at hand, at once.
+    func picture(at item: RollItem, _ maxPixel: Int) -> UIImage? { pictures.now(item, maxPixel) }
     func thumbnail(for item: RollItem, maxPixel: Int = 400) async -> UIImage? { await pictures.picture(item, maxPixel) }
 
     private func purgeThumbs(_ item: RollItem) { pictures.forget(item) }

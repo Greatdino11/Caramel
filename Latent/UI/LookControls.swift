@@ -21,9 +21,10 @@ struct LookRow<Content: View>: View {
 struct LookName: View {
     let title: String
     @ScaledMetric(relativeTo: .caption2) private var width = 70.0
+    @Environment(\.dynamicTypeSize) private var type
     var body: some View {
         Text(title).font(Theme.small).foregroundStyle(Theme.soft).lineLimit(1).fixedSize()
-            .frame(minWidth: width, alignment: .leading)
+            .frame(minWidth: type.isAccessibilitySize ? nil : width, alignment: .leading)       // there it has a line of its own
             .accessibilityHidden(true)
     }
 }
@@ -59,23 +60,51 @@ struct LookPiece: View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         shape.fill((raised || on ? Self.high : Self.low).shadow(.inner(color: Theme.cream.opacity(0.20), radius: 0.5, y: 1)))
             .shadow(color: .black.opacity(raised ? 0.45 : 0.25), radius: raised ? 2.5 : 1.5, y: 1)
+            .overlay { if on { Lamplight().clipShape(shape).transition(.asymmetric(insertion: .identity, removal: .opacity.animation(.easeOut(duration: 0.14)))) } }
             .overlay {
-                if on { shape.strokeBorder(Theme.caramel, lineWidth: contrast == .increased ? 2.5 : 1.5) }
+                if on { shape.strokeBorder(Theme.caramel, lineWidth: contrast == .increased ? 2.5 : 2) }
                 else if contrast == .increased { shape.strokeBorder(raised ? Theme.label : Theme.soft, lineWidth: 1) }
             }
     }
 }
+
+/// What's lit when something is on. The light comes on in the middle, runs to the edges and is a little too bright for a moment, as a lamp is; off, it's just gone.
+struct Lamplight: View {
+    @State private var out = Motion.isReduced
+    @State private var flare = 0.0
+    var body: some View {
+        GeometryReader { g in
+            Ellipse().fill(Theme.caramel.opacity(0.16 + flare))
+                .frame(width: g.size.width * 1.45, height: g.size.height * 1.45)
+                .scaleEffect(x: out ? 1 : 0.8 * g.size.height / max(1, g.size.width), y: out ? 1 : 0.8)          // round, to begin with
+                .blur(radius: out ? 0 : 7)
+                .position(x: g.size.width / 2, y: g.size.height / 2)
+        }
+        .onAppear {
+            guard !out, live else { out = true; return }
+            flare = 0.42
+            withAnimation(.easeOut(duration: 0.20)) { out = true }
+            withAnimation(.easeIn(duration: 0.30)) { flare = 0 }
+        }
+    }
+    /// Switched on now, not when the page it's on was opened.
+    @Environment(\.lampsAreLive) private var live
+}
+
+extension EnvironmentValues { @Entry var lampsAreLive = false }
 
 // MARK: - Switch
 
 /// Something that's on or off, or a short thing to press. On has an edge and a tick, so it reads without seeing the colour.
 struct LookChip: View {
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var plain
     let title: String
     let on: Bool
     /// As wide as there's room for, to line up with the rows above.
     var wide = false
     var action: () -> Void
+    @State private var live = false
 
     var body: some View {
         let name = title.hasSuffix(" ✓") ? String(title.dropLast(2)) : title
@@ -87,17 +116,16 @@ struct LookChip: View {
                 .lineLimit(1).fixedSize()
                 .foregroundStyle(on ? Theme.caramel : isEnabled ? Theme.label : Theme.dim)
                 .padding(.horizontal, 18).frame(maxWidth: wide ? .infinity : nil, minHeight: 36)
-                .background { LookPiece(on: on) }
-                .overlay(alignment: .leading) {
-                    // In the space beside the name, so nothing moves along when it's switched.
-                    Image(systemName: "checkmark").font(Theme.mono(9, .black)).foregroundStyle(Theme.caramel)
-                        .padding(.leading, wide ? 12 : 6)
-                        .scaleEffect(on ? 1 : 0.4).opacity(on ? 1 : 0)
+                .background { LookPiece(on: on).environment(\.lampsAreLive, live) }
+                .overlay(alignment: .bottom) {
+                    // For who doesn't go by colour: a drop under the name, where it leaves the name in the middle.
+                    if plain, on { Circle().fill(Theme.caramel).frame(width: 5, height: 5).padding(.bottom, 3) }
                 }
-                .animation(Motion.snap, value: on)
+                .animation(Motion.fade, value: on)
                 .fingertip()
+                .task { live = true }
         }
-        .buttonStyle(.press)
+        .buttonStyle(.press(.key))
         .accessibilityLabel(LookLabels.spoken(name))
         .accessibilityAddTraits(on ? .isSelected : [])
     }
@@ -105,7 +133,22 @@ struct LookChip: View {
 
 // MARK: - Selector
 
-/// One of a few: a moulded piece slides along its slot to the one that's chosen.
+/// One solid piece behind a row of equal places, at one of them. It's the same piece wherever it is, so it slides rather than fading from one to the other,
+/// except with Reduce Motion.
+struct Plate<Piece: View>: View {
+    let at: Int?, of: Int
+    @ViewBuilder let piece: Piece
+    var body: some View {
+        if let at {
+            GeometryReader { g in
+                let w = g.size.width / CGFloat(max(1, of))
+                piece.frame(width: w, height: g.size.height).offset(x: w * CGFloat(at)).id(Motion.isReduced ? at : 0).transition(.opacity)
+            }
+        }
+    }
+}
+
+/// One of a few: a moulded piece slides along its slot to the one that's chosen, and stops dead. The drop of caramel on it runs after it.
 struct LookChoice<Value: Hashable>: View {
     let title: String
     let options: [(value: Value, name: String)]
@@ -114,7 +157,7 @@ struct LookChoice<Value: Hashable>: View {
 
     @Environment(\.dynamicTypeSize) private var type
     @Environment(\.isEnabled) private var isEnabled
-    @Namespace private var plate
+    private var place: Int? { options.firstIndex { $0.value == chosen } }
 
     var body: some View {
         Group {
@@ -127,13 +170,27 @@ struct LookChoice<Value: Hashable>: View {
             } else {
                 HStack(spacing: Space.s) {
                     if !title.isEmpty { LookName(title: title) }
-                    HStack(spacing: 0) { ForEach(options, id: \.value) { cell($0, stacked: false) } }.background { LookWell().padding(.vertical, 4) }
+                    HStack(spacing: 0) { ForEach(options, id: \.value) { cell($0, stacked: false) } }
+                        .background { LookWell().padding(.vertical, 4); Plate(at: place, of: options.count) { LookPiece(radius: Radius.m - 2, raised: true).padding(.horizontal, 2).padding(.vertical, 6) } }
+                        .overlay { drop }
                 }
             }
         }
-        .animation(Motion.isReduced ? Motion.fade : Motion.snap, value: chosen)
+        .animation(Motion.isReduced ? Motion.fade : Motion.quiet, value: chosen)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(title.capitalized)
+    }
+
+    /// Under the one that's on.
+    @ViewBuilder private var drop: some View {
+        if isEnabled, let i = place {
+            GeometryReader { g in
+                let middle = g.size.width / CGFloat(options.count) * (CGFloat(i) + 0.5)
+                Syrup(left: middle - 7, right: middle + 7, fill: Theme.caramel).frame(height: 2.5).offset(y: g.size.height - 11.5)
+                    .id(Motion.isReduced ? i : 0).transition(.opacity)
+            }
+            .allowsHitTesting(false).accessibilityHidden(true)
+        }
     }
 
     private func cell(_ option: (value: Value, name: String), stacked: Bool) -> some View {
@@ -150,19 +207,11 @@ struct LookChoice<Value: Hashable>: View {
             .padding(.horizontal, stacked ? Space.m : Space.xs)
             .frame(maxWidth: .infinity, minHeight: Space.target)
             .background {
-                if on {
-                    LookPiece(radius: Radius.m - 2, raised: true)
-                        .overlay(alignment: .bottom) {
-                            // A drop of caramel under the one that's on.
-                            if !stacked, isEnabled { Capsule().fill(Theme.caramel).frame(width: 14, height: 2.5).padding(.bottom, 3) }
-                        }
-                        .padding(.horizontal, 2).padding(.vertical, stacked ? 2 : 6)
-                        .matchedGeometryEffect(id: "plate", in: plate)
-                }
+                if on, stacked { LookPiece(radius: Radius.m - 2, raised: true).padding(2) }
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.press(0.97))
+        .buttonStyle(.press)
         .accessibilityLabel(LookLabels.spoken(option.name))
         .accessibilityAddTraits(on ? .isSelected : [])
     }
@@ -219,6 +268,13 @@ struct SliderTravel {
         if value == range.lowerBound || value == range.upperBound { return .end }
         if let normal, value == normal || (old - normal) * (value - normal) < 0 { return .normal }
         return click == clicked ? .none : .step
+    }
+
+    /// Where the cap is seen: heavy, it hangs in every step and then goes on to the next. Not where the steps are too close to be told apart.
+    func held(_ step: Double) -> CGFloat {
+        guard step > 0, !Motion.isReduced, cap >= 0, cap <= width else { return cap }
+        let apart = width * CGFloat(step / (range.upperBound - range.lowerBound))
+        return apart < 9 ? cap : min(width, CGFloat(Notch.caught(Double(cap / apart))) * apart)
     }
 
     /// Which click of its travel a value is at: one a step, but never so close together that they'd blur.
@@ -323,7 +379,7 @@ struct LookSlider: View {
     }
 
     private func ended() {
-        withAnimation(Motion.snap) { hand.travel = nil; hand.held = false }
+        withAnimation(Motion.quiet) { hand.travel = nil; hand.held = false }
         settle()
         onRelease()
     }
@@ -376,7 +432,7 @@ private struct SliderTrack: View {
     var body: some View {
         GeometryReader { geo in
             let width = max(1, geo.size.width - Self.cap), mid = geo.size.height / 2
-            let at = hand.travel?.cap ?? width * SliderTravel.share(value, of: range)
+            let at = hand.travel?.held(step) ?? width * SliderTravel.share(value, of: range)
             let zero = width * (range.lowerBound < 0 && range.upperBound > 0 ? SliderTravel.share(0, of: range) : 0)
             let lit = (from: max(0, min(at, zero)), to: min(width, max(at, zero)))
             let marks = SliderMarks(count: marks(width), neutral: neutral.map { SliderTravel.share($0, of: range) }, near: at, swell: hand.held && !Motion.isReduced ? 1 : 0)
@@ -409,7 +465,7 @@ private struct SliderTrack: View {
                         .transition(.scale(scale: 0.6, anchor: UnitPoint(x: (at + Self.cap / 2) / geo.size.width, y: 0.4)).combined(with: .opacity))
                 }
             }
-            .animation(hand.travel == nil ? Motion.snap : nil, value: value)
+            .animation(hand.travel == nil ? Motion.quiet : nil, value: value)
         }
         .animation(Motion.press, value: hand.travel != nil)
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.row)) } action: { hand.track = $0 }
@@ -449,6 +505,7 @@ private struct SliderMarks: Shape {
     }
 }
 
+/// A block with some weight: held, it's lifted straight out of its slot; let go of, it's put back down.
 private struct SliderCap: View {
     let held: Bool
     var body: some View {
@@ -458,8 +515,16 @@ private struct SliderCap: View {
             .overlay(Capsule().fill(Theme.cocoa.opacity(0.6)).frame(width: 2, height: 10))
             .frame(width: 18, height: 26)
             .shadow(color: .black.opacity(held ? 0.55 : 0.45), radius: held ? 7 : 2.5, y: held ? 5 : 1.5)
-            .scaleEffect(held && !Motion.isReduced ? 1.18 : 1)
+            .scaleEffect(held && !Motion.isReduced ? 1.14 : 1)
+            .offset(y: held && !Motion.isReduced ? -2 : 0)
+            .animation(held ? .easeOut(duration: 0.10) : .easeIn(duration: 0.09), value: held)
     }
+}
+
+/// Something that turns or slides in steps is held in each of them.
+enum Notch {
+    /// Where it's seen when it's at `p`, in steps: slow round a whole one, quick between two.
+    static func caught(_ p: Double) -> Double { p - 0.75 * sin(2 * .pi * p) / (2 * .pi) }
 }
 
 /// The finger on the row. Sideways it's the slider's; up or down it's left to whatever scrolls or closes.

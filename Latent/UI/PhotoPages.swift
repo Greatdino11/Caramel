@@ -17,8 +17,11 @@ final class Viewing {
     /// How large it's shown, while that changes: "1:1".
     var size: String?
 
+    /// The photo is on its way home.
+    var leaving = false
+
     /// How much there is to see of what's round the photo.
-    var controls: Double { alone || turned ? 0 : 1 - min(pull * 2.4, 1) }
+    var controls: Double { alone || turned || leaving ? 0 : 1 - min(pull * 2.4, 1) }
 
     @ObservationIgnored weak var pages: PhotoPages?
     @ObservationIgnored weak var strip: PhotoStripView?
@@ -58,6 +61,11 @@ final class PhotoPages: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
     /// Where photos go when the controls are out, in this view.
     private var area = CGRect.zero
     private var angle = CGFloat.zero
+    /// How the pages lie on the screen now, and the photo that's in the air while they're being turned.
+    private var lying = CGFloat.zero
+    private var swing: PhotoSwing?
+    /// How the phone was held when the photo was last turned with it.
+    private var facing: CGFloat = 0
     /// Put upright by hand while the phone is still held this way.
     private var keptUpright: CGFloat?
     private var arranging = false
@@ -67,6 +75,8 @@ final class PhotoPages: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
     private var developed: TrayModel?
     /// Set for a photo that comes in by itself: from the side when the one before was deleted, or up when it's put back.
     private var entrance: CGVector?
+    /// A photo has been up since this was opened.
+    private var shownOne = false
 
     private let pull = UIPanGestureRecognizer(), tap = UITapGestureRecognizer(), press = UILongPressGestureRecognizer()
     private var grip = CGPoint.zero, slack = CGPoint.zero
@@ -81,6 +91,7 @@ final class PhotoPages: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
         scroller.contentInsetAdjustmentBehavior = .never
         scroller.clipsToBounds = false; scroller.scrollsToTop = false
         scroller.delegate = self
+        scroller.plainEdges()
         addSubview(turner); turner.addSubview(scroller)
         pull.addTarget(self, action: #selector(pulled)); pull.maximumNumberOfTouches = 1
         tap.addTarget(self, action: #selector(tapped))
@@ -138,10 +149,12 @@ final class PhotoPages: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
         if self.area != area {
             let first = self.area == .zero
             self.area = area
-            if !viewing.alone, !viewing.turned { arrange(animated: !first) } else { arrange(animated: false) }
+            // The next moment: SwiftUI lets nothing move by itself while it's drawing the screen, and the photo jumped.
+            if !first, !viewing.alone, !viewing.turned { DispatchQueue.main.async { self.arrange() } } else { arrange(animated: false) }
         }
         if self.angle != angle {
             self.angle = angle; keptUpright = nil
+            nod(angle)
             DispatchQueue.main.async { self.turn() }            // not in the middle of drawing the screen
         }
         fill()
@@ -220,13 +233,25 @@ final class PhotoPages: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
         let again = loaded[key]?.id == item.id, hurry = scrubbing
         loaded[key] = item
         loading[key]?.cancel()
+        // Under a moving finger every photo is seen, if only small at first: whatever's at hand, at once.
+        let ready = again ? nil : roll.picture(at: item, 2400) ?? roll.picture(at: item, PrintPictures.grid) ?? roll.picture(at: item, 400)
+        if let ready { page.show(ready) } else if hurry, !again, let tiny = roll.picture(at: item, PhotoStripView.pixels) { page.show(tiny) }
         loading[key] = Task { [weak self, weak page, roll] in
-            if !again, let small = await roll.thumbnail(for: item), !Task.isCancelled, let page { page.show(small) }
-            if hurry || !soon { try? await Task.sleep(for: .milliseconds(140)) }
+            var small = ready
+            if !again, small == nil { small = await roll.thumbnail(for: item) }
+            if !again, let small, !Task.isCancelled, let page {
+                page.show(small)
+                // The first one has turned on its way here.
+                if let self, page === self.page, !self.shownOne { self.shownOne = true; self.turn(animated: false) }
+            }
+            // Reading and drawing a whole print takes its time: not for one that's only passing.
+            if hurry || !soon { try? await Task.sleep(for: .milliseconds(hurry ? 220 : 140)) }
             guard !Task.isCancelled else { return }
             async let size = Task.detached(priority: .userInitiated) { PhotoPager.pixelSize(item.url) }.value
             let sharp = await roll.thumbnail(for: item, maxPixel: 2400)
             let pixels = await size
+            // Millions of pixels to hand over: not while a finger or a throw is moving the pages.
+            while !Task.isCancelled, let self, self.isMoving { try? await Task.sleep(for: .milliseconds(30)) }
             guard !Task.isCancelled, let self, let page else { return }
             self.loading[key] = nil
             if let pixels { page.pixels = pixels }
@@ -279,7 +304,7 @@ final class PhotoPages: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
     /// Where a photo rests on its page.
     private var home: CGRect {
         let whole = CGRect(origin: .zero, size: turner.bounds.size)
-        if viewing.turned { return whole.insetBy(dx: max(safeAreaInsets.top, safeAreaInsets.bottom), dy: 0) }
+        if viewing.turned { return PhotoStage.sideways(bounds.size, safe: safeAreaInsets) }
         return viewing.alone && !viewing.byZooming ? whole.insetBy(dx: 0, dy: max(safeAreaInsets.top, safeAreaInsets.bottom)) : area
     }
 
@@ -300,6 +325,7 @@ final class PhotoPages: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
         let work = {
             self.quietly {
                 let turned = self.viewing.turned, size = self.bounds.size
+                self.lying = turned ? self.angle : 0
                 self.turner.transform = turned ? CGAffineTransform(rotationAngle: self.angle) : .identity
                 self.turner.bounds.size = turned ? CGSize(width: size.height, height: size.width) : size
                 self.turner.center = CGPoint(x: size.width / 2, y: size.height / 2)
@@ -336,12 +362,13 @@ final class PhotoPages: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
     /// Everything but the photo away, or back.
     func setAlone(_ alone: Bool) {
         viewing.byZooming = false
-        if viewing.turned { keptUpright = angle }
+        if viewing.turned { keptUpright = angle; turnPages(false, from: swing?.now ?? flight().map { ($0.frame, $0.turn) }); return }
         withAnimation(Motion.fade) { viewing.alone = alone; viewing.turned = false; viewing.size = nil }
         arrange()
     }
 
     private func zoomStarts() {
+        putDown()
         // The first tap of a double tap has just put the controls away: that was the zoom's doing too.
         if viewing.alone, Date().timeIntervalSince(tappedAt) < 0.5 { viewing.byZooming = true }
         guard !viewing.alone, !viewing.turned else { return }
@@ -368,18 +395,62 @@ final class PhotoPages: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
     }
 
     /// A wide photo fills the screen when the phone is held sideways, and goes back when it's upright.
-    private func turn() {
-        let wide = page?.image.map { $0.size.width > $0.size.height * 1.05 } ?? false
+    private func turn(animated: Bool = true) {
+        let wide = page?.image.map { PhotoStage.isWide($0.size) } ?? false
         let want = angle != 0 && keptUpright != angle && (wide || viewing.turned)
-        guard want != viewing.turned || (want && turner.transform != CGAffineTransform(rotationAngle: angle)) else { return }
+        guard want != viewing.turned || (want && facing != angle) else { return }
+        facing = angle
+        let from = swing?.now ?? flight().map { ($0.frame, $0.turn) }        // before a zoomed one is made to fit
         if let page, page.isZoomed { page.fit(); scroller.isScrollEnabled = true; viewing.zoomed = false }
         viewing.byZooming = false
-        withAnimation(Motion.fade) { viewing.turned = want; viewing.alone = false }
-        // The neighbours would sweep across the screen.
-        let one = page
-        for p in pages.values where p !== one { p.alpha = 0 }
-        arrange()
-        UIView.animate(withDuration: 0.1, delay: 0.4, options: .allowUserInteraction) { for p in self.pages.values { p.alpha = 1 } }
+        guard animated else { viewing.turned = want; viewing.alone = false; arrange(animated: false); return }
+        turnPages(want, from: from)
+    }
+
+    /// The photo is picked up, turned with the phone and put down again, a little past level and back; what was round it steps out of its way.
+    /// Everything else is already in its new place underneath.
+    private func turnPages(_ want: Bool, from: (CGRect, CGFloat)?) {
+        let image = page?.image
+        swing?.end(); swing = nil
+        withAnimation(want ? .easeOut(duration: 0.12) : .easeOut(duration: 0.2).delay(Motion.isReduced ? 0.1 : 0.2)) { viewing.turned = want; viewing.alone = false; viewing.size = nil }
+        guard window != nil, let from, let image, let page, bounds.width > 0 else { arrange(animated: false); return }
+        if Motion.isReduced {
+            // Out of sight while it changes places: nothing sweeps past.
+            UIView.animate(withDuration: 0.10, delay: 0, options: .curveEaseIn) { self.turner.alpha = 0 } completion: { _ in
+                self.arrange(animated: false)
+                page.transform = CGAffineTransform(scaleX: 0.98, y: 0.98)
+                UIView.animate(withDuration: 0.20, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) { self.turner.alpha = 1; page.transform = .identity }
+            }
+            Feedback.land(in: 0.2)
+            return
+        }
+        arrange(animated: false)
+        for p in pages.values { p.photoIsHidden = true }
+        let to = want ? PhotoStage.turned(image.size, on: bounds.size, safe: safeAreaInsets) : PhotoStage.fit(image.size, in: area)
+        let swing = PhotoSwing(image, from: from.0, turn: from.1, in: self)
+        self.swing = swing
+        swing.go(to: to, turn: lying) { [weak self] in
+            guard let self, self.swing === swing else { return }
+            self.putDown()
+        }
+        Feedback.land(in: PhotoSwing.contact)
+    }
+
+    /// The turned photo is the page's own again: it's there, or a finger wants it.
+    private func putDown() {
+        guard let swing else { return }
+        for p in pages.values { p.photoIsHidden = false }
+        swing.end(); self.swing = nil
+    }
+
+    /// A tall photo stays as it is when the phone is turned: it only shows that it noticed.
+    private func nod(_ to: CGFloat) {
+        guard to != 0, !viewing.turned, !Motion.isReduced, window != nil, let page, !page.isZoomed, !isMoving, let size = page.image?.size, !PhotoStage.isWide(size) else { return }
+        let a = CAKeyframeAnimation(keyPath: "transform.rotation.z"), way = to > 0 ? 1.0 : -1.0
+        a.values = [0, 0.055 * way, -0.020 * way, 0.006 * way, 0]; a.keyTimes = [0, 0.28, 0.58, 0.82, 1]
+        a.timingFunctions = [CAMediaTimingFunction(name: .easeOut)] + Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: 3)
+        a.duration = 0.5
+        page.layer.add(a, forKey: "nod")
     }
 
     // MARK: swiping
@@ -394,6 +465,8 @@ final class PhotoPages: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
         fill()
         viewing.passing = id(at: near)
     }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) { putDown() }
 
     func scrollViewWillEndDragging(_ scrollView: UIScrollView, withVelocity velocity: CGPoint, targetContentOffset: UnsafeMutablePointer<CGPoint>) {
         tell(min(max(Int((targetContentOffset.pointee.x / step).rounded()), 0), count - 1))
@@ -441,6 +514,7 @@ final class PhotoPages: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
 
     override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
         guard let page else { return g === tap }
+        if g !== tap { putDown() }
         switch g {
         case pull:
             let v = pull.velocity(in: turner)
@@ -515,14 +589,9 @@ final class PhotoPages: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
 
     private func leave(_ page: PhotoPage, _ v: CGPoint) {
         isUserInteractionEnabled = false
-        // Held sideways the photo lies across the screen, and there's no flying from there.
-        guard !viewing.turned else {
-            withAnimation(Motion.fade) { viewing.pull = 1 }
-            UIView.animate(withDuration: 0.22, delay: 0, options: .curveEaseOut) { page.transform = page.transform.translatedBy(x: 0, y: 260); page.alpha = 0 }
-            actions.close(nil)
-            return
-        }
-        let flight = self.flight(velocity: CGSize(width: v.x, height: v.y))
+        // The finger's own directions, on the screen.
+        let on = v.applying(CGAffineTransform(rotationAngle: viewing.turned ? angle : 0))
+        let flight = self.flight(velocity: CGSize(width: on.x, height: on.y))
         withAnimation(Motion.fade) { viewing.pull = 1 }
         actions.close(flight)
         page.photoIsHidden = flight != nil
@@ -530,13 +599,21 @@ final class PhotoPages: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
 
     /// The photo as it is now, to go on from here on its own.
     func flight(velocity: CGSize = .zero) -> PhotoFlight? {
+        putDown()
         guard let page, let item, let image = prints[ObjectIdentifier(page)] ?? page.image else { return nil }
-        return PhotoFlight(id: item.id, image: image, frame: page.photoOnScreen, velocity: velocity, lifted: page.lifted, corner: page.corner)
+        return PhotoFlight(id: item.id, image: image, frame: place(of: page).frame, velocity: velocity, lifted: page.lifted, corner: page.corner, turn: lying)
+    }
+
+    /// Where a page's photo is on the screen now, as if it weren't turned, and how it's turned.
+    func place(of page: PhotoPage) -> (frame: CGRect, turn: CGFloat) {
+        let f = page.photoOnScreen
+        // Lying on its side, it's as wide on the screen as it is high.
+        return (lying == 0 ? f : CGRect(x: f.midX - f.height / 2, y: f.midY - f.width / 2, width: f.height, height: f.width), lying)
     }
 
     /// Closed with the button: it goes from where it is.
     func close() {
-        let flight = viewing.turned || Motion.isReduced ? nil : flight()
+        let flight = Motion.isReduced ? nil : flight()
         isUserInteractionEnabled = false
         actions.close(flight)
         page?.photoIsHidden = flight != nil
@@ -565,7 +642,7 @@ final class PhotoPages: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
         entrance = CGVector(dx: 0.6, dy: 0)
         UIView.animate(withDuration: Motion.isReduced ? 0.2 : 0.34, delay: 0, options: .curveEaseIn) {
             ghost.alpha = 0
-            if !Motion.isReduced { ghost.transform = CGAffineTransform(translationX: 0, y: self.bounds.height * 0.45).scaledBy(x: 0.72, y: 0.72).rotated(by: 0.05) }
+            if !Motion.isReduced { ghost.transform = CGAffineTransform(translationX: 0, y: self.bounds.height * 0.45).scaledBy(x: 0.66, y: 0.66).rotated(by: 0.16) }
         } completion: { _ in ghost.removeFromSuperview() }
     }
 
@@ -612,6 +689,63 @@ final class PhotoPages: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
     func showPlain(_ image: UIImage?, opening: CGRect) { page?.showPlain(image, opening: opening) }
 }
 
+/// The open photo while it's being turned with the phone. Core Animation carries it, each part on a spring of its own.
+@MainActor
+final class PhotoSwing {
+    private let card = UIView(), photo = UIImageView()
+    private var landed: DispatchWorkItem?
+    /// When it's seen to have its new size.
+    static let contact = 0.34
+
+    init(_ image: UIImage, from: CGRect, turn: CGFloat, in view: UIView) {
+        card.isUserInteractionEnabled = false
+        photo.image = image; photo.contentMode = .scaleAspectFill; photo.clipsToBounds = true
+        photo.layer.minificationFilter = .trilinear
+        card.addSubview(photo); view.addSubview(card)
+        card.layer.position = CGPoint(x: from.midX, y: from.midY)
+        photo.bounds.size = from.size; photo.center = .zero
+        card.layer.setValue(turn, forKeyPath: "transform.rotation.z")
+    }
+
+    /// Where it's seen to be, as if it weren't turned, and how far it is.
+    var now: (CGRect, CGFloat) {
+        let c = card.layer.presentation() ?? card.layer, p = photo.layer.presentation() ?? photo.layer, s = p.bounds.size
+        return (CGRect(x: c.position.x - s.width / 2, y: c.position.y - s.height / 2, width: s.width, height: s.height), c.value(forKeyPath: "transform.rotation.z") as? CGFloat ?? 0)
+    }
+
+    func go(to place: CGRect, turn: CGFloat, landed done: @escaping () -> Void) {
+        func spring(_ layer: CALayer, _ key: String, _ to: Any, _ duration: Double, _ bounce: Double) {
+            let a = CASpringAnimation(perceptualDuration: duration, bounce: bounce)
+            a.keyPath = key; a.fromValue = layer.value(forKeyPath: key); a.toValue = to
+            a.duration = a.settlingDuration
+            layer.setValue(to, forKeyPath: key)
+            layer.add(a, forKey: key)
+        }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        spring(card.layer, "transform.rotation.z", turn, 0.48, 0.24)
+        spring(card.layer, "position", CGPoint(x: place.midX, y: place.midY), 0.44, 0.10)
+        spring(photo.layer, "bounds.size", place.size, 0.44, 0.10)
+        let dip = CAKeyframeAnimation(keyPath: "transform.scale")
+        dip.values = [1, 0.93, 1.012, 1]; dip.keyTimes = [0, 0.28, 0.72, 1]
+        dip.timingFunctions = [CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeInEaseOut), CAMediaTimingFunction(name: .easeInEaseOut)]
+        dip.duration = 0.52
+        photo.layer.add(dip, forKey: "dip")
+        CATransaction.commit()
+        let work = DispatchWorkItem(block: done)
+        landed = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.60, execute: work)
+    }
+
+    func end() { landed?.cancel(); card.removeFromSuperview() }
+}
+
+extension UIScrollView {
+    /// iOS softens the top edge of whatever scrolls. A photo is never to be softened; turned on its side, half of it was.
+    func plainEdges() {
+        if #available(iOS 26, *) { for edge in [topEdgeEffect, bottomEdgeEffect, leftEdgeEffect, rightEdgeEffect] { edge.isHidden = true } }
+    }
+}
+
 private extension UIView {
     /// All of it, wherever it's scrolled to.
     var whole: CGRect { CGRect(origin: .zero, size: bounds.size) }
@@ -619,7 +753,7 @@ private extension UIView {
 
 extension Motion {
     /// Something large finding its new place after a tap: no overshoot. The same on the photo (UIKit) as on what's round it.
-    static let settleTime = 0.38
+    static let settleTime = 0.32
     static let settle = Animation.spring(duration: settleTime, bounce: 0)
 }
 
@@ -634,9 +768,12 @@ struct PhotoPagesView: View {
 
     var body: some View {
         let quick = preview.frame.flatMap { id in preview.image.map { (id, $0) } }
-        Holder(viewing: viewing, roll: model.roll, items: model.roll.items, tray: open == PhotoPages.tray || model.isDeveloping, open: open, area: area,
-               angle: Self.pose ?? model.orientation.angle.radians, quick: quick, busy: model.isDeveloping(open), actions: actions)
+        Holder(stage: model.stage, viewing: viewing, roll: model.roll, items: model.roll.items, tray: open == PhotoPages.tray || model.isDeveloping, open: open, area: area,
+               angle: Self.held(model), quick: quick, busy: model.isDeveloping(open), actions: actions)
     }
+
+    /// How the phone is held, in radians.
+    static func held(_ model: AppModel) -> CGFloat { pose ?? model.orientation.angle.radians }
 
     /// "-turn 90": as if the phone were held sideways.
     static var pose: CGFloat? {
@@ -649,10 +786,14 @@ struct PhotoPagesView: View {
     }
 
     private struct Holder: UIViewRepresentable {
-        let viewing: Viewing, roll: RollStore, items: [RollItem], tray: Bool, open: String, area: CGRect, angle: CGFloat
+        let stage: PhotoStage, viewing: Viewing, roll: RollStore, items: [RollItem], tray: Bool, open: String, area: CGRect, angle: CGFloat
         let quick: (String, UIImage)?, busy: Bool, actions: PhotoPages.Actions
 
-        func makeUIView(context: Context) -> PhotoPages { PhotoPages(viewing: viewing, roll: roll) }
+        func makeUIView(context: Context) -> PhotoPages {
+            let v = PhotoPages(viewing: viewing, roll: roll)
+            stage.pages = v
+            return v
+        }
         func updateUIView(_ v: PhotoPages, context: Context) {
             v.actions = actions
             v.update(items: items, tray: tray, open: open, area: area, angle: angle, quick: quick, busy: busy)

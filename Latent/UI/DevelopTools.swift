@@ -8,8 +8,6 @@ struct ToolNames: View {
     let tools: [DevelopTool]
     let changed: Set<DevelopTool>
     let putBack: (DevelopTool) -> Void
-    @Namespace private var plate
-    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         HStack(spacing: 0) {
@@ -17,7 +15,7 @@ struct ToolNames: View {
                 let on = tool == t, dot = changed.contains(t)
                 Button {
                     if !on { Feedback.selection() }
-                    withAnimation(Motion.snap) { tool = t }
+                    withAnimation(Motion.quiet) { tool = t }
                 } label: {
                     VStack(spacing: 3) {
                         Image(systemName: t.symbol(on))
@@ -32,13 +30,6 @@ struct ToolNames: View {
                     .foregroundStyle(on ? Theme.caramel : Theme.soft)
                     .padding(.horizontal, 2)
                     .frame(maxWidth: .infinity, minHeight: Space.target + 4)
-                    .background {
-                        if on {
-                            RoundedRectangle(cornerRadius: Radius.m, style: .continuous).fill(Theme.panel)
-                                .overlay { if contrast == .increased { RoundedRectangle(cornerRadius: Radius.m, style: .continuous).strokeBorder(Theme.caramel, lineWidth: 1) } }
-                                .matchedGeometryEffect(id: "plate", in: plate)
-                        }
-                    }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.press)
@@ -49,7 +40,12 @@ struct ToolNames: View {
                 .accessibilityShowsLargeContentViewer { Label(t.name, systemImage: t.symbol(on)) }
             }
         }
-        .animation(Motion.snap, value: changed)
+        .background {
+            Plate(at: tools.firstIndex(of: tool), of: tools.count) {
+                LookPiece(radius: Radius.m - 2, raised: true).padding(.horizontal, 2)          // the key of `LookChoice`
+            }
+        }
+        .animation(Motion.quiet, value: changed)
         .padding(.horizontal, Space.s)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Tools")
@@ -110,7 +106,7 @@ struct FilmTool: View {
             }
             .frame(height: Space.target)
             .padding(.horizontal, Space.edge)
-            .animation(Motion.snap, value: reset == nil)
+            .animation(Motion.quiet, value: reset == nil)
         }
     }
 }
@@ -131,10 +127,10 @@ struct PhotoFilmStrip: View {
     @ScaledMetric(relativeTo: .caption2) private var type = 1.0
     @State private var row: CGFloat = 0
 
-    /// The camera's films fit side by side. With large type they can't: then each is wide enough to read.
+    /// The camera's films fit side by side. With large type they can't: then each is wide enough to read, and two and a half are in sight.
     static func tile(in row: CGFloat, type: CGFloat) -> CGFloat {
         let n = CGFloat(FilmStock.camera.count), share = ((row - 2 * Space.edge - (n - 1) * Space.s) / n).rounded(.down)
-        return share >= 58 * max(1, type) ? min(share, 100 * max(1, type)) : 100 * type
+        return share >= 58 * max(1, type) ? min(share, 100 * max(1, type)) : min(100 * type, max(100, row / 2.6))
     }
 
     private struct Wanted: Equatable { let photo: RollItem?, films: Set<String>, busy: Bool }
@@ -154,13 +150,19 @@ struct PhotoFilmStrip: View {
                 .padding(.horizontal, Space.edge)
             }
             .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .scrollClipDisabled()                               // a box that hops isn't cut off
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { row = $0 }
             .onAppear { proxy.scrollTo(on, anchor: .center) }
             .onChange(of: item.id) { proxy.scrollTo(on, anchor: .center) }
             .onChange(of: on) { was, _ in
                 // From nothing, as the photo is opened, it's simply there.
-                withAnimation(films.contains { $0.id == was } ? Motion.move : nil) { proxy.scrollTo(on, anchor: .center) }
+                withAnimation(films.contains { $0.id == was } ? Motion.glide : nil) { proxy.scrollTo(on, anchor: .center) }
             }
+        }
+        .task(id: item.id) {
+            // Swiped on while editing: this photo at once, and then on each film. Never the last one's pictures, nor the boxes.
+            guard item.hasNegative, let small = await model.roll.thumbnail(for: item), !Task.isCancelled else { return }
+            samples.wait(for: item, plain: small)
         }
         .task(id: Wanted(photo: rested ? item : nil, films: inSight, busy: model.isDeveloping(item.id))) {
             // Never in the way of the photo itself.
@@ -179,33 +181,21 @@ struct PhotoFilmStrip: View {
             Feedback.selection()
             use(film.id)
         } label: {
-            ZStack(alignment: .top) {
-                if let picture = samples.pictures[film.id] {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Color.clear
-                            .overlay { Image(uiImage: picture).resizable().scaledToFill() }
-                            .clipShape(RoundedRectangle(cornerRadius: Radius.s, style: .continuous))
-                            .overlay {
-                                if chosen { RoundedRectangle(cornerRadius: Radius.s + 2.5, style: .continuous).stroke(Theme.caramel, lineWidth: 2).padding(-2.5) }
-                            }
-                            .padding(.bottom, 3)
-                        Text(film.name).foregroundStyle(chosen ? Theme.caramel : Theme.label)
-                        Text(verbatim: "\(film.iso)").foregroundStyle(chosen ? Theme.caramel : Theme.dim)
-                    }
-                    .font(Theme.small).lineLimit(1)
-                    .transition(.opacity)
-                } else {
-                    FilmLabel(film: film, on: chosen, width: width)
-                        .transition(.opacity)
-                }
+            // The same tile from the start: only what's in it comes in later.
+            VStack(alignment: .leading, spacing: 6) {
+                Color.clear
+                    .overlay { FilmPicture(film: film, samples: samples) }
+                    .clipShape(RoundedRectangle(cornerRadius: Radius.s, style: .continuous))
+                    .chosenRing(chosen, radius: Radius.s)
+                Text(film.name).font(Theme.small).lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(chosen ? Theme.caramel : Theme.label)
             }
             .frame(width: width)
-            .frame(maxHeight: .infinity, alignment: .top)
-            .padding(.top, 3)                                   // room for the frame round the chosen one
-            .animation(Motion.fade, value: samples.pictures[film.id] == nil)
+            .padding(.top, 4)                                   // room for the frame round the chosen one
+            .padding(.bottom, 2)
+            .animation(Motion.quiet, value: chosen)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.press)
+        .buttonStyle(.press(.print))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(film.displayName)
         .accessibilityHint(film.blurb)
@@ -224,18 +214,17 @@ struct LightTool: View {
         VStack(spacing: Space.xs) {
             VStack(spacing: 1) {
                 Text(Self.title(push)).font(Theme.heading).foregroundStyle(push == 0 ? Theme.label : Theme.caramel)
-                    .contentTransition(.numericText(value: push))
                 Text(Self.note(push)).font(Theme.note).foregroundStyle(Theme.soft)
             }
             .lineLimit(1)
-            .animation(Motion.fade, value: push)
+            .contentTransition(.identity).animation(nil, value: push)          // the words go with the wheel: faded, a quick turn left them in a smear
             .frame(maxWidth: .infinity, minHeight: Space.target)
             .accessibilityHidden(true)                          // the dial says it
             .overlay(alignment: .trailing) {
-                ResetButton(action: reset).animation(Motion.snap, value: reset == nil)
+                ResetButton(action: reset).animation(Motion.quiet, value: reset == nil)
             }
             .padding(.horizontal, Space.edge)
-            ExposureDial(value: $push, name: "Light", unit: "Stops").frame(maxHeight: 76)
+            ExposureDial(value: $push).frame(maxHeight: 76)
         }
     }
 
@@ -286,7 +275,7 @@ struct EffectsTool: View {
                 if reset != nil { ResetButton(action: reset).padding(.trailing, Space.edge) }
             }
             .frame(height: Space.target)
-            .animation(Motion.snap, value: reset == nil)
+            .animation(Motion.quiet, value: reset == nil)
         }
     }
 }
@@ -321,7 +310,7 @@ struct LabTool: View {
                 ResetButton(action: reset)
             }
             .frame(height: Space.target)
-            .animation(Motion.snap, value: reset == nil)
+            .animation(Motion.quiet, value: reset == nil)
         }
         .padding(.horizontal, Space.edge)
         .onChange(of: item.id) { pictures = [:]; asIs = nil }
@@ -349,7 +338,7 @@ struct LabTool: View {
                         else if let asIs { Image(uiImage: asIs).resizable().scaledToFill().opacity(0.3).transition(.opacity) }
                     }
                     .clipShape(RoundedRectangle(cornerRadius: Radius.s, style: .continuous))
-                    .overlay { if on { RoundedRectangle(cornerRadius: Radius.s + 2.5, style: .continuous).stroke(Theme.caramel, lineWidth: 2).padding(-2.5) } }
+                    .chosenRing(on, radius: Radius.s)
                     .animation(Motion.fade, value: pictures[s] == nil)
                 Text(s?.label ?? "Plain scan").font(Theme.small).lineLimit(1).minimumScaleFactor(0.8)
                     .foregroundStyle(on ? Theme.caramel : Theme.label)
@@ -395,7 +384,7 @@ struct LensTool: View {
                 ResetButton(action: reset)
             }
             .frame(height: Space.target)
-            .animation(Motion.snap, value: reset == nil)
+            .animation(Motion.quiet, value: reset == nil)
             LookSlider(title: "Blur", value: with(\.blur), range: 0.1...1, label: { edit.lens == nil ? "Off" : LookLabels.percent($0) }) { apply() }
                 .frame(height: Space.target)
             HStack(spacing: Space.m) {
@@ -413,7 +402,7 @@ struct LensTool: View {
 
 // MARK: - Crop
 
-/// What's cut from the negative. Where it's cut is chosen on the photo itself (`CropOverlay`).
+/// What's cut from the negative: its shape, which way up it is, and that it's level. Where and how close is chosen on the photo itself (`CropOverlay`).
 struct CropTool: View {
     @Binding var edit: FrameEdit
     let negativeSize: CGSize?
@@ -422,41 +411,86 @@ struct CropTool: View {
     let apply: () -> Void
     let reset: (() -> Void)?
 
-    /// Nothing is cut off, so there's nothing to move.
-    private var isWhole: Bool {
-        guard let aspect = edit.aspect, let n = negativeSize, min(n.width, n.height) > 0 else { return edit.aspect == nil }
-        return abs(max(n.width, n.height) / min(n.width, n.height) - aspect.longOverShort) < 0.01
+    var body: some View {
+        VStack(spacing: Space.xs) {
+            shapes.frame(maxHeight: 76)
+            HStack(spacing: Space.s) {
+                Button {
+                    Feedback.click(.whole)
+                    edit.framing.turns = (edit.framing.turns + 3) % 4
+                    apply()
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: "rotate.left").font(.system(size: 15, weight: .bold)).frame(height: 17)
+                        Text("Turn").font(Theme.small).lineLimit(1)
+                    }
+                    .foregroundStyle(Theme.label)
+                    .fingertip()
+                }
+                .buttonStyle(.press)
+                .accessibilityLabel("Turn the photo")
+                .accessibilityHint("A quarter turn to the left")
+                .accessibilityValue(["Upright", "On its right side", "Upside down", "On its left side"][((edit.framing.turns % 4) + 4) % 4])
+                .frame(width: 48)
+                TiltDial(value: tilt).frame(maxWidth: .infinity)
+                // Its place is kept: the middle of the wheel stays the middle of the screen.
+                ZStack { ResetButton(action: reset) }.frame(width: 48)
+            }
+            .frame(height: 52)
+            .padding(.horizontal, Space.edge)
+            .animation(Motion.quiet, value: reset == nil)
+        }
     }
 
-    var body: some View {
-        VStack(spacing: Space.s) {
-            HStack(spacing: 6) {
-                ForEach([nil] + AspectRatio.allCases.map(Optional.some), id: \.self) { a in
-                    PictureChip(title: a.map { $0 == .pano ? "XPan" : $0.label } ?? "Full", on: edit.aspect == a) {
-                        if a == nil { edit.cropShift = 0 }
-                        edit.aspect = a; apply()
-                    } picture: {
-                        CropPicture(negative: negativeSize ?? CGSize(width: 3, height: 4), aspect: a, shift: edit.aspect == a ? edit.cropShift : 0, on: edit.aspect == a)
-                    }
-                    .accessibilityLabel(a.map { "Crop \($0 == .pano ? "XPan, very wide" : $0.rawValue.replacingOccurrences(of: ":", with: " to "))" } ?? "Whole negative")
-                }
-            }
-            .frame(maxHeight: 76)
-            HStack(spacing: Space.s) {
-                if bordered {
+    @ViewBuilder private var shapes: some View {
+        let all = [nil] + AspectRatio.allCases.map(Optional.some)
+        if bordered {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(all, id: \.self) { shape($0).frame(width: 58) }
+                    Rectangle().fill(Theme.dim.opacity(0.5)).frame(width: 1, height: 36).padding(.horizontal, 2)
                     ForEach(FrameStyle.allCases) { f in
-                        PictureChip(title: f == .none ? "Plain" : f.label, on: edit.border == f, wide: true) { edit.border = f; apply() } picture: { BorderPicture(border: f).scaleEffect(0.7) }
+                        PictureChip(title: f == .none ? "Plain" : f.label, on: edit.border == f) { edit.border = f; apply() } picture: { BorderPicture(border: f) }
+                            .frame(width: 58)
                             .accessibilityLabel(f == .none ? "No border" : "\(f.label) border")
                     }
-                } else {
-                    Text(isWhole ? "Everything the camera saw" : "Drag the photo to move the crop").font(Theme.note).foregroundStyle(Theme.soft)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                ResetButton(action: reset)
+                .padding(.horizontal, Space.edge)
             }
-            .frame(height: Space.target)
-            .animation(Motion.snap, value: reset == nil)
+        } else {
+            HStack(spacing: 6) { ForEach(all, id: \.self) { shape($0) } }.padding(.horizontal, Space.edge)
         }
-        .padding(.horizontal, Space.edge)
+    }
+
+    /// Pressed again, a shape that isn't square lies down, or stands up.
+    private func shape(_ a: AspectRatio?) -> some View {
+        let on = edit.aspect == a, stands = a != nil && a != .r1x1, crop = on ? edit.framing : FreeCrop(turns: edit.framing.turns)
+        return PictureChip(title: a.map { $0 == .pano ? "XPan" : $0.label } ?? "Full", on: on) {
+            let old = edit.aspect
+            if on && !stands && (a != nil || edit.framing.zoom == 1) { return }
+            var e = edit
+            e.framing = edit.framing.keepingPlace(on: negativeSize, from: old, to: a) { c in
+                if on, stands { c.sideways.toggle() } else if a == nil { c.sideways = false; c.zoom = 1; c.x = 0; c.y = 0 }
+            }
+            e.aspect = a
+            edit = e; apply()
+        } picture: {
+            CropPicture(negative: negativeSize ?? CGSize(width: 3, height: 4), aspect: a, crop: crop, on: on)
+        }
+        .overlay(alignment: .topTrailing) {
+            if on, stands {
+                Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: 9, weight: .bold)).foregroundStyle(Theme.caramel).padding(5)
+                    .allowsHitTesting(false).accessibilityHidden(true).transition(.opacity)
+            }
+        }
+        .animation(Motion.fade, value: on)
+        .accessibilityLabel(a.map { "Crop \($0 == .pano ? "XPan, very wide" : $0.rawValue.replacingOccurrences(of: ":", with: " to "))" } ?? "Whole negative")
+        .accessibilityHint(on && stands ? "Turns the shape on its side" : "")
+    }
+
+    private var tilt: Binding<Double> {
+        Binding { edit.framing.tilt } set: { new in
+            edit.framing = edit.framing.keepingPlace(on: negativeSize, from: edit.aspect, to: edit.aspect) { $0.tilt = new }
+        }
     }
 }

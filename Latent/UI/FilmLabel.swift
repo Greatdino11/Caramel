@@ -10,15 +10,22 @@ struct FilmLabel: View {
     var size = Size.strip
     /// In the camera, so that all of them fit side by side. Nil: its usual width.
     var width: CGFloat?
+    /// It isn't to hop when it's picked: it was picked somewhere else, and is on its way back.
+    var still = false
+    /// Only the box: no room round it, no shade, no frame.
+    var bare = false
     /// What's printed, kept apart from `film`: two versions of a film you made count as equal, and a changed one has to be drawn again.
     private let face: FilmFace
     /// Of a box 64 high.
     static let corner: CGFloat = 12
     @Environment(\.colorSchemeContrast) private var contrast
     @ScaledMetric(relativeTo: .caption2) private var type = 1.0
+    /// Counts the times it was picked: it hops, and a wave goes through its mark.
+    @State private var picks = 0.0
+    @State private var jumps = 0
 
-    init(film: FilmStock, on: Bool = false, size: Size = .strip, width: CGFloat? = nil) {
-        self.film = film; self.on = on; self.size = size; self.width = width
+    init(film: FilmStock, on: Bool = false, size: Size = .strip, width: CGFloat? = nil, still: Bool = false, bare: Bool = false) {
+        self.film = film; self.on = on; self.size = size; self.width = width; self.still = still; self.bare = bare
         face = FilmFace.of(film)
     }
 
@@ -35,36 +42,42 @@ struct FilmLabel: View {
         let edge = size == .strip ? 4.0 : 0, w = frame.width - edge * 2, h = frame.height - edge * 2, u = h / 64
         let corner = size == .row ? 9 : Self.corner * u, shape = RoundedRectangle(cornerRadius: corner, style: .continuous)
         // In the strip, films that aren't on sit back in the shade; the one that's on is lifted out into the light.
-        let light = on || size == .row ? 1 : FilmFace.unlit, back = size == .strip && !on
-        ZStack(alignment: .topLeading) {
-            Canvas { [face, size] c, s in
-                let side = size == .row ? s.height * 0.92 : min(s.height * 0.64, s.width * 0.43)         // clear of the number
-                c.fill(Path(CGRect(origin: .zero, size: s)), with: .color(Color(face.ground * light)))
-                face.mark.draw(in: CGRect(x: s.width - side, y: s.height - side, width: side, height: side), colours: face.colours.map { $0 * light },
-                               ground: face.ground * light, &c)
-            }
+        let shaded = !on && size != .row && !bare, back = size == .strip && !on
+        let box = ZStack(alignment: .topLeading) {
+            FilmArt(face: face, small: size == .row, times: picks)
+            Color.black.opacity(shaded ? 1 - FilmFace.unlit : 0)
             if size != .row { print(u, w).foregroundStyle(Color(face.ink)) }
         }
         .frame(width: w, height: h)
         .overlay(LinearGradient(colors: [.white.opacity(0.14), .clear, .black.opacity(0.12)], startPoint: .top, endPoint: .bottom))
+        .overlay { if on, size == .strip { BoxShine() } }
         .clipShape(shape)
         .overlay(shape.strokeBorder(LinearGradient(colors: contrast == .increased ? [Theme.cream.opacity(0.6)] : [.white.opacity(0.34), .white.opacity(0.06)], startPoint: .top, endPoint: .bottom), lineWidth: 1))
+        if bare { box } else { box
         .scaleEffect(back ? 0.95 : 1).offset(y: back ? 1.5 : 0)
         .frame(width: frame.width, height: frame.height)
         .overlay {
             RoundedRectangle(cornerRadius: corner + edge, style: .continuous).strokeBorder(Theme.caramel, lineWidth: 2)
                 .opacity(on ? 1 : 0).scaleEffect(on ? 1 : 0.94)
         }
-        .animation(Motion.snap, value: on)
+        .animation(Motion.quiet, value: on)
+        .modifier(Rocking(times: jumps))
+        .onChange(of: on) {
+            guard on, !still, size == .strip, !Motion.isReduced else { return }
+            jumps += 1
+            withAnimation(.linear(duration: Hop.lasts)) { picks += 1 }
+        }
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(spoken)
         .accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
+        }
     }
 
     private func print(_ u: CGFloat, _ w: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(face.name).font(Theme.mono(12.5 * u, .bold)).lineLimit(2).minimumScaleFactor(0.85).multilineTextAlignment(.leading)
+            // A single word is never broken in two.
+            Text(face.name).font(Theme.mono(12.5 * u, .bold)).lineLimit(face.name.contains(" ") ? 2 : 1).minimumScaleFactor(0.6).multilineTextAlignment(.leading)
             Spacer(minLength: 0)
             Text(face.speed).font(Theme.mono(min(w * 0.25, (face.speed.count > 3 ? 15.5 : 21) * u), .bold)).tracking(-0.8 * u).lineLimit(1).fixedSize()
         }
@@ -72,6 +85,33 @@ struct FilmLabel: View {
     }
 
     private var spoken: String { "\(film.name), ISO \(film.iso). \(film.blurb)" }
+}
+
+/// Light that slides over the box that's on as the phone is tilted. Held straight there's none.
+private struct BoxShine: View {
+    @Environment(AppModel.self) private var model: AppModel?
+    var body: some View {
+        let lean = model?.level.lean ?? .zero, much = min(1, hypot(lean.x, lean.y) * 1.4), at = 0.5 - 0.75 * lean.x + 0.35 * lean.y
+        LinearGradient(stops: [.init(color: .white.opacity(0), location: 0), .init(color: .white.opacity(0.42 * much), location: 0.5), .init(color: .white.opacity(0), location: 1)],
+                       startPoint: UnitPoint(x: at - 0.38, y: 0), endPoint: UnitPoint(x: at + 0.38, y: 0.55))
+            .allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
+/// The box's colour and its mark.
+private struct FilmArt: View, Animatable {
+    let face: FilmFace
+    let small: Bool
+    var times: Double
+    var animatableData: Double { get { times } set { times = newValue } }
+
+    var body: some View {
+        Canvas { [face, small, times] c, s in
+            let side = small ? s.height * 0.92 : min(s.height * 0.64, s.width * 0.40)         // clear of the number
+            c.fill(Path(CGRect(origin: .zero, size: s)), with: .color(Color(face.ground)))
+            face.mark.draw(in: CGRect(x: s.width - side, y: s.height - side, width: side, height: side), colours: face.colours, ground: face.ground, swaying: times, &c)
+        }
+    }
 }
 
 extension Color {
@@ -167,30 +207,35 @@ enum FilmMark: Equatable {
 
     static func of(_ id: String) -> FilmMark { FilmFamily.allCases.first { $0.films.contains(id) }?.mark ?? .flower }
 
-    /// Drawn against the lower right corner of `r`, a square.
-    func draw(in r: CGRect, colours: [RGB], ground: RGB, _ c: inout GraphicsContext) {
+    /// Drawn against the lower right corner of `r`, a square. `swaying`: as in `Hop`; a whole number is at rest.
+    func draw(in r: CGRect, colours: [RGB], ground: RGB, swaying times: Double = 0, _ c: inout GraphicsContext) {
         guard colours.count == 5 else { return }
-        let s = r.width
+        let s = r.width, moves = times != times.rounded(.down)
+        func sway(_ i: Int) -> CGFloat { moves ? CGFloat(Hop.sway(times, i)) : 0 }
         func fill(_ p: Path, _ i: Int) { c.fill(p, with: .color(Color(i < 5 ? colours[i] : ground))) }
         func disc(_ x: CGFloat, _ y: CGFloat, _ q: CGFloat) -> Path { Path(ellipseIn: CGRect(x: x - q, y: y - q, width: q * 2, height: q * 2)) }
         switch self {
         case .stripes:
             c.clip(to: Path(r))
             for i in 0..<5 {
-                let a = r.minX + s * 0.2 * CGFloat(i)
+                let a = r.minX + s * (0.2 * CGFloat(i) + 0.13 * sway(4 - i))
                 fill(Path { $0.addLines([CGPoint(x: a, y: r.maxY), CGPoint(x: a + s * 0.204, y: r.maxY),
                                          CGPoint(x: a + s * 1.204, y: r.minY), CGPoint(x: a + s, y: r.minY)]); $0.closeSubpath() }, i)
             }
         case .stairs:
             for i in 0..<5 {
-                let h = s * 0.184, x = s * (0.62 - 0.155 * CGFloat(i))
+                let h = s * 0.184, x = s * (0.62 - 0.155 * CGFloat(i) - 0.16 * sway(i))
                 fill(Path(CGRect(x: r.minX + x, y: r.maxY - h * CGFloat(5 - i), width: s - x, height: h + 0.3)), i)
             }
         case .sunrise:
             c.clip(to: Path(r))
-            for i in 0..<5 { fill(disc(r.maxX, r.maxY, s * (1 - 0.19 * CGFloat(i))), i) }
+            for i in 0..<5 { fill(disc(r.maxX, r.maxY, s * max(0.05, 1 - 0.19 * CGFloat(i) + 0.12 * sway(4 - i))), i) }
         case .moon:
-            // Discs that all touch at the upper right, the last one in the box's own colour: a crescent.
+            // Discs that all touch at the upper right, the last one in the box's own colour: a crescent. Moving, it rolls once round.
+            if moves {
+                let t = times - times.rounded(.down), x = 1 - pow(1 - min(1, t * 1.25), 3)
+                c.translateBy(x: r.maxX - s * 0.5, y: r.minY + s * 0.5); c.rotate(by: .radians(2 * .pi * x)); c.translateBy(x: -(r.maxX - s * 0.5), y: -(r.minY + s * 0.5))
+            }
             for i in 0..<6 {
                 let q = s * (0.44 - 0.052 * CGFloat(i))
                 fill(disc(r.maxX - s * 0.16 - 0.8 * q, r.minY + s * 0.24 + 0.6 * q, q), i)
@@ -198,18 +243,18 @@ enum FilmMark: Equatable {
         case .zigzag:
             c.clip(to: Path(r))
             for i in 0..<5 {
-                let d = s * 0.2, y = r.minY + s * (0.02 + 0.2 * CGFloat(i))
+                let d = s * 0.2 * (1 + 0.7 * sway(i)), y = r.minY + s * (0.02 + 0.2 * CGFloat(i))
                 let edge = (0...4).map { CGPoint(x: r.minX + s * CGFloat($0) / 4, y: y + ($0 % 2 == 0 ? d : 0)) }
                 fill(Path { $0.addLines(edge + edge.reversed().map { CGPoint(x: $0.x, y: $0.y + d + 0.3) }); $0.closeSubpath() }, i)
             }
         case .wedge:
             for i in 0..<5 {
-                let w = s * 0.184, h = s * (0.3 + 0.155 * CGFloat(i))
+                let w = s * 0.184, h = s * (0.3 + 0.155 * CGFloat(i) + 0.20 * sway(4 - i))
                 fill(Path(CGRect(x: r.maxX - w * CGFloat(5 - i), y: r.maxY - h, width: w + 0.3, height: h)), i)
             }
         case .flower:
             for i in 0..<5 {
-                let a = Double(i) / 5 * 2 * .pi - .pi / 2
+                let a = Double(i) / 5 * 2 * .pi - .pi / 2 + 1.1 * Double(sway(0))
                 fill(disc(r.maxX - s * 0.46 + cos(a) * s * 0.23, r.maxY - s * 0.44 + sin(a) * s * 0.23, s * 0.19), i)
             }
         }

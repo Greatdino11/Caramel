@@ -604,7 +604,7 @@ final class RollDayTests: XCTestCase {
         let days = RollDay.group(items)
         XCTAssertEqual(days.map(\.key), ["2026-11-21", "2026-11-20"])
         XCTAssertEqual(days[0].items.count, 2)
-        XCTAssertEqual(days[1].title, "Fri 20 Nov")
+        XCTAssertEqual(days[1].title, d3.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated)))
     }
 }
 

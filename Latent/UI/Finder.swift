@@ -11,10 +11,12 @@ final class Finder {
     private(set) var turn = 0.0
     /// The other camera is still starting: nothing to see yet.
     private(set) var turning = false
+    /// Only the page of films is over it: the last picture stays, and it's there at once when the page goes.
+    @ObservationIgnored var comparing = false
     @ObservationIgnored private var clearing: Task<Void, Never>?
 
     func say(_ text: String, for seconds: Double = 1.4) {
-        withAnimation(word == nil ? Motion.snap : nil) { word = text }
+        withAnimation(word == nil ? Motion.quiet : nil) { word = text }
         clearing?.cancel()
         clearing = Task {
             try? await Task.sleep(for: .seconds(seconds))
@@ -41,7 +43,7 @@ final class Finder {
         guard !turning, camera.hasFrontCamera else { return }
         turning = true
         Feedback.selection()
-        if !Motion.isReduced { withAnimation(.spring(duration: 0.46, bounce: 0.12)) { turn += 180 } }
+        if !Motion.isReduced { withAnimation(.timingCurve(0.45, 0, 0.12, 1, duration: 0.44)) { turn += 180 } }
         Task {
             async let half: ()? = try? Task.sleep(for: .milliseconds(170))      // edge on by then
             await camera.flip()

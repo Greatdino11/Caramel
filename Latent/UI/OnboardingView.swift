@@ -9,7 +9,7 @@ struct OnboardingView: View {
     private static let another = "Now put another film on it."
     private static let negative = "Every photo keeps its negative, so you can change its film any time."
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var reduceMotion: Bool { Motion.isReduced }
     @State private var lesson = FirstLesson()
     @State private var step = Step.aim
     @State private var film = FirstLesson.films[0]
@@ -240,14 +240,14 @@ struct OnboardingView: View {
     /// Pressed again while it's developing: no need to wait.
     private func hurry() {
         guard lesson.prints[FirstLesson.films[0].id] != nil else { Feedback.refused(); return }
-        withAnimation(Motion.hero) { progress = 1; lamp = 0 }
+        withAnimation(Motion.glide) { progress = 1; lamp = 0 }
         nameIt()
     }
 
     private func nameIt() {
         guard step == .developing else { return }
         Feedback.developed()
-        withAnimation(Motion.snap) { step = .films }
+        withAnimation(Motion.quiet) { step = .films }
         Task { try? await Task.sleep(for: .seconds(0.1)); named = true }
         UIAccessibility.post(notification: .screenChanged, argument: nil)
     }

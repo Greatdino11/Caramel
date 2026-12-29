@@ -18,7 +18,7 @@ final class TrayModel {
 
 struct TrayView: View {
     let tray: TrayModel
-    @Environment(\.accessibilityReduceMotion) private var still
+    private var still: Bool { Motion.isReduced }
 
     var body: some View {
         let shape = tray.image.map { $0.size.width / max($0.size.height, 1) } ?? tray.shape

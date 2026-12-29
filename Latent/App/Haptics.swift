@@ -109,6 +109,8 @@ final class Haptics: @unchecked Sendable {
             case .whole: UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.8)
             case .rest: UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             case .lift: UIImpactFeedbackGenerator(style: .medium).impactOccurred(intensity: 0.7)
+            case .level: UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.4)
+            case .caught: UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.4)
             case .land, .closed: UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.6)
             case .stop, .developed: UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.9)
             case .refused: UINotificationFeedbackGenerator().notificationOccurred(.warning)

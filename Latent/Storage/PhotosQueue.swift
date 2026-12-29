@@ -100,6 +100,8 @@ struct PhotosDoor {
     /// Looks for photos an imported roll was linked to. Returns the identifiers of the ones that are here, by base name;
     /// nil if Latent can't see the whole library, so can't tell.
     var find: ([String: PhotoRef]) async -> [String: String]?
+    /// iOS hasn't asked about Photos yet.
+    var isUndecided: () -> Bool = { false }
 
     static let library = PhotosDoor(
         isRefused: {
@@ -112,5 +114,6 @@ struct PhotosDoor {
         update: PhotoLibrary.applyEdits,
         delete: PhotoLibrary.delete,
         cloudNames: PhotoLibrary.cloudNames,
-        find: PhotoLibrary.find)
+        find: PhotoLibrary.find,
+        isUndecided: { PHPhotoLibrary.authorizationStatus(for: .readWrite) == .notDetermined })
 }

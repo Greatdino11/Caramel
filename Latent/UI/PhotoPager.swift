@@ -22,11 +22,15 @@ struct PhotoPager: View {
     @State private var editing = Self.startsEditing
     /// How tall the tools are, so that a photo without any keeps the same place.
     @State private var toolsHeight: CGFloat = 194
+    /// The tools have been made, out of sight: they're ready when Edit is pressed.
+    @State private var toolsMade = false
     /// The frame whose latest change is being undone: what the tools show for it isn't what it will be.
     @State private var takingBack: String?
     /// Counts the changes made with the tools, to tell whether there was one since.
     @State private var changes = 0
     @State private var message: Message?
+    /// The film a photo was left on when the app was: said on coming back.
+    @State private var keptAway: String?
     @State private var confirmDelete = false
     @State private var showInfo = false
 
@@ -37,7 +41,8 @@ struct PhotoPager: View {
     @State private var sharing = false
     /// The frame `edit` is of.
     @State private var loadedFor = ""
-    @State private var choosing = false
+    /// Its first print's settings.
+    @State private var takenAs = FrameEdit.blank
     @State private var preview = EditPreview()
 
     private static var startsEditing: Bool {
@@ -50,7 +55,8 @@ struct PhotoPager: View {
     private var item: RollItem? { model.roll.item(id: selection) }
 
     /// Something to say over the photo, for a moment. `stays`: until there's something else to say.
-    private struct Message: Equatable { let id = UUID(); let text: String; var stays = false }
+    /// `undo`: it can be taken back from here. `of`: it's about that photo, not the one that's open.
+    private struct Message: Equatable { let id = UUID(); let text: String; var stays = false, undo = false; var of: String? }
 
     var body: some View {
         let item = item
@@ -72,24 +78,32 @@ struct PhotoPager: View {
         }
         .overlay(alignment: .top) {
             if let message {
-                Toast(text: message.text).id(message.id).padding(.top, Space.s).padding(.horizontal, Space.edge)
-                    .onTapGesture { self.message = nil }
+                Group {
+                    if message.undo { Toast(text: message.text, button: "Undo", hint: "Undo", action: { if let of = message.of { undo(of: of) } else { undo() } }) { self.message = nil } }
+                    else { Toast(text: message.text).onTapGesture { self.message = nil } }
+                }
+                .id(message.id).padding(.top, Space.s).padding(.horizontal, Space.edge)
             }
         }
-        .animation(Motion.snap, value: message)
+        .animation(Motion.quiet, value: message)
         .task(id: message) {
             guard let message, !message.stays else { return }
-            try? await Task.sleep(for: .seconds(max(2.2, Double(message.text.count) * 0.06)))
+            try? await Task.sleep(for: .seconds(message.undo ? 6 : max(2.2, Double(message.text.count) * 0.06)))
             if !Task.isCancelled, self.message == message { self.message = nil }
         }
         .onChange(of: selection, initial: true) { old, new in
             // A push/pull still settling on the frame being left would be lost: develop it now. The frame just left gets
             // its single Photos update, after any change still in line for it.
-            if old != new { settle() }
+            let kept = old != new ? keeps() : nil, left = loadedFor
             if old != new, !model.isDeveloping(old), hasNews(old) { model.flushPhotos([old]) }
             load()
+            // It's no longer in sight, so it's said here.
+            if let kept { say("Last photo kept on \(kept)", undo: true, of: left) }
         }
-        .onChange(of: model.isActive) { if !model.isActive { settle() } }
+        .onChange(of: model.isActive) {
+            if !model.isActive { keptAway = keeps() ?? keptAway }
+            else if let film = keptAway { keptAway = nil; say("Kept on \(film)", undo: true) }
+        }
         .onChange(of: model.roll.items) { was, items in
             // What was in the tray has landed: on to it.
             guard selection == PhotoPages.tray else { return }
@@ -101,8 +115,13 @@ struct PhotoPager: View {
             if let newest = model.roll.items.first { selection = newest.id } else { close(nil) }
         }
         .onDisappear { settle() }
-        .sheet(isPresented: $choosing) {
-            if let item { FilmPicker(current: edit.stockID, photo: item, choose: use) }
+        // Flicking through films makes nothing. The one that's stayed on is developed.
+        .task(id: Tried(frame: loadedFor, film: edit.stockID)) {
+            guard !editing else { return }
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            // Said at once: it's on its way, and can already be stopped.
+            if let film = keeps() { say("Kept on \(film)", undo: true) }
         }
         .sheet(isPresented: $showInfo) { if let item { PhotoInfo(item: item) } }
         .sheet(isPresented: $sharing) {
@@ -117,6 +136,8 @@ struct PhotoPager: View {
         .task { await pose() }
         #endif
     }
+
+    private struct Tried: Equatable { let frame, film: String }
 
     // MARK: pieces
 
@@ -158,26 +179,30 @@ struct PhotoPager: View {
     /// Everything round the photo.
     private func controls(_ item: RollItem?) -> some View {
         VStack(spacing: 0) {
-            PhotoCaption(viewing: viewing, open: selection, editing: editing, comparing: comparing, choose: { choosing = true }, compare: compare, info: { showInfo = true })
+            PhotoCaption(viewing: viewing, open: selection, edit: loadedFor == selection ? edit : nil, takenOn: takenAs.stockID,
+                         editing: editing, comparing: comparing, tryOn: tryOn, compare: compare, info: { showInfo = true })
                 .padding(.horizontal, Space.edge)
-                .padding(.top, Space.s)
+                .padding(.top, Space.s).padding(.bottom, editing ? Space.s : 0)
+                .deckLine()
             if !editing {
-                PhotoStrip(viewing: viewing, open: selection).padding(.vertical, Space.xs).transition(.opacity)
+                PhotoStrip(viewing: viewing, open: selection).padding(.vertical, Space.xs).transition(.swap)
             }
             if let item, item.hasNegative {
                 // Put away, it's still there: it shows a change until its print is made.
                 ToolPanel(item: item, tool: $tool, edit: $edit, loadedFor: loadedFor, negativeSize: negativeSize, preview: preview,
-                          use: use, apply: apply, settle: settle, away: !editing)
+                          use: use, apply: apply, settle: { settle() }, away: !editing, made: $toolsMade)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { if editing, $0 > 60 { toolsHeight = $0 } }
             } else if editing {
                 Text(item == nil ? "It can be changed as soon as it's developed." : Self.noNegative)
                     .font(Theme.note).foregroundStyle(Theme.soft).multilineTextAlignment(.center)
                     .padding(.horizontal, Space.xl)
+                    .minimumScaleFactor(0.7)
                     .frame(maxWidth: .infinity).frame(height: toolsHeight)
+                    .deckLine()
+                    .transition(.swap)
             }
             bar(item)
         }
-        .deckType()
         .overlay(alignment: .top) {
             DevelopLine(busy: model.isDeveloping(selection) || selection == PhotoPages.tray, seconds: model.lastDevelopSeconds ?? 1.5)
                 .id(selection)
@@ -190,43 +215,43 @@ struct PhotoPager: View {
 
     private func bar(_ item: RollItem?) -> some View {
         RollBottomBar(done: editing) {
-            if editing {
-                let can = item.map { model.canUndo($0.id) || model.isDeveloping($0.id) } ?? false
-                Button(action: undo) { RoundIcon(systemName: "arrow.uturn.backward", tint: can ? Theme.label : Theme.dim, title: "Undo") }
-                    .disabled(!can)
-                    .accessibilityLabel("Undo the last change")
-            } else {
-                HStack(spacing: Space.m) {
-                    Button { viewing.pages?.close() ?? close(nil) } label: { RoundIcon(systemName: "square.grid.2x2", title: "Roll") }
-                        .accessibilityLabel("All photos")
-                    Button { Feedback.selection(); sharing = true } label: { RoundIcon(systemName: "square.and.arrow.up", tint: item == nil ? Theme.dim : Theme.label, title: "Share") }
+            // The outer buttons stay where they are and change what they do; the inner ones go.
+            let can = !editing || item.map { model.canUndo($0.id) || model.isDeveloping($0.id) } ?? false
+            HStack(spacing: Space.m) {
+                Button { if editing { undo() } else { viewing.pages?.close() ?? close(nil) } } label: {
+                    RoundIcon(systemName: editing ? "arrow.uturn.backward" : "square.grid.2x2", tint: can ? Theme.label : Theme.dim, title: editing ? "Undo" : "Roll")
+                }
+                .disabled(!can)
+                .accessibilityLabel(editing ? "Undo the last change" : "All photos")
+                if !editing {
+                    Button(action: share) { RoundIcon(systemName: "square.and.arrow.up", tint: item == nil ? Theme.dim : Theme.label, title: "Share") }
                         .disabled(item == nil)
                         .accessibilityLabel("Share")
+                        .transition(.swap)
                 }
             }
         } center: {
             if editing { Feedback.click(.rest); turnEditing(false) } else { exit() }
         } trailing: {
-            if editing {
-                let film = item.flatMap { model.originalFilm(of: $0) }
-                Button {
-                    guard let item else { return }
-                    Feedback.selection()
-                    model.dropWaiting(item.id); goBack(item.id) { try await model.backToOriginal(item.id) }
-                } label: { RoundIcon(systemName: "clock.arrow.circlepath", tint: film == nil ? Theme.dim : Theme.label, title: "Original") }
-                    .disabled(film == nil)
-                    .accessibilityLabel("Back to the original\(film.map { ", \($0)" } ?? "")")
-            } else {
-                HStack(spacing: Space.m) {
+            let film = editing ? item.flatMap { model.originalFilm(of: $0) } : nil, can = editing ? film != nil : item != nil
+            HStack(spacing: Space.m) {
+                if !editing {
                     Button {
                         guard item?.hasNegative == true else { say(Self.noNegative); Feedback.refused(); return }
                         Feedback.selection(); turnEditing(true)
                     } label: { RoundIcon(systemName: "slider.horizontal.3", tint: item?.hasNegative == true ? Theme.label : Theme.dim, title: "Edit") }
                         .disabled(item == nil)
                         .accessibilityLabel("Edit")
-                    Button { confirmDelete = true } label: { RoundIcon(systemName: "trash", tint: item == nil ? Theme.dim : Theme.label, title: "Delete") }
-                        .disabled(item == nil)
-                        .accessibilityLabel("Delete")
+                        .transition(.swap)
+                }
+                Button {
+                    guard editing else { confirmDelete = true; return }
+                    guard let item else { return }
+                    Feedback.selection()
+                    model.dropWaiting(item.id); goBack(item.id) { try await model.backToOriginal(item.id) }
+                } label: { RoundIcon(systemName: editing ? "clock.arrow.circlepath" : "trash", tint: can ? Theme.label : Theme.dim, title: editing ? "Original" : "Delete") }
+                        .disabled(!can)
+                        .accessibilityLabel(editing ? "Back to the original\(film.map { ", \($0)" } ?? "")" : "Delete")
                         .confirmationDialog("Delete this photo?", isPresented: $confirmDelete, titleVisibility: .visible) {
                             let linked = item.map { model.roll.photosID(for: $0) != nil } == true
                             if linked {
@@ -240,20 +265,25 @@ struct PhotoPager: View {
                                 RollGrid.putBack(1)
                             }
                         }
-                }
             }
         }
-        .buttonStyle(.press)
+        .buttonStyle(.press(.key))
     }
 
     private func turnEditing(_ on: Bool) {
-        if !on { settle() }
-        withAnimation(Motion.isReduced ? Motion.fade : Motion.settle) { editing = on }
-        AccessibilityNotification.ScreenChanged().post()
+        settle()
+        func go() {
+            withAnimation(Motion.isReduced ? Motion.fade : Motion.settle) { editing = on }
+            AccessibilityNotification.ScreenChanged().post()
+        }
+        // Making the tools takes long enough to lose the start of the move: pressed before they were ready, they're made first.
+        guard on, !toolsMade else { go(); return }
+        toolsMade = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03, execute: go)
     }
 
-    private func say(_ text: String?, stays: Bool = false) {
-        message = text.map { Message(text: $0, stays: stays) }
+    private func say(_ text: String?, stays: Bool = false, undo: Bool = false, of: String? = nil) {
+        message = text.map { Message(text: $0, stays: stays, undo: undo, of: of) }
         if let text { AccessibilityNotification.Announcement(text).post() }
     }
 
@@ -293,9 +323,40 @@ struct PhotoPager: View {
         apply()
     }
 
+    /// Shows this photo on another film. Nothing is made of it until it's left on it.
+    private func tryOn(_ id: String) {
+        guard let item, loadedFor == item.id, id != edit.stockID, id == item.stockID || FilmStock.with(id: id) != nil else { return }
+        Feedback.selection()
+        changes += 1
+        edit = Self.tried(id, on: edit, before: [model.latestEdit(for: item), takenAs])
+    }
+
+    /// Only the film changes. Back on one it has been on, it's as strong as it was.
+    static func tried(_ id: String, on edit: FrameEdit, before: [FrameEdit]) -> FrameEdit {
+        if let was = before.first(where: { $0.stockID == id }) { return edit.taking(.film, from: was) }
+        var e = edit
+        e.stockID = id; e.strength = 1
+        return e
+    }
+
+    /// Shares what's on screen: a film just put on is developed first.
+    private func share() {
+        guard let item else { return }
+        Feedback.selection()
+        let kept = settle(), change = model.pendingEdits[item.id]?.last
+        guard kept != nil || change != nil else { sharing = true; return }
+        if change != nil { say("Developing it first…", stays: true) }
+        Task {
+            let problem = await kept?.value
+            _ = await change?.task.value
+            guard selection == item.id, !editing, problem == nil else { return }
+            say(nil); sharing = true
+        }
+    }
+
     // MARK: actions
 
-    static func pixelSize(_ url: URL) -> CGSize? {
+    nonisolated static func pixelSize(_ url: URL) -> CGSize? {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
               let p = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
               let w = p[kCGImagePropertyPixelWidth] as? CGFloat, let h = p[kCGImagePropertyPixelHeight] as? CGFloat else { return nil }
@@ -305,9 +366,17 @@ struct PhotoPager: View {
     private func load() {
         message = nil
         guard let item else { return }
+        model.withdrawOffer(item.id)
         // As it will be: a change still in line for this frame counts, or the next one would undo it.
         edit = model.latestEdit(for: item)
-        negativeSize = Self.pixelSize(item.negativeURL)
+        let first = model.roll.original(of: item) ?? (item.stockID, model.roll.recipe(for: item))
+        takenAs = FrameEdit(stockID: first.stockID, recipe: first.recipe, blur: model.prefs.blurAmount)
+        // Out of the way: it's read from a large file, and this is the moment a swipe goes on by itself.
+        if loadedFor != item.id { negativeSize = nil }
+        Task {
+            let size = await Task.detached(priority: .userInitiated) { Self.pixelSize(item.negativeURL) }.value
+            if loadedFor == item.id { negativeSize = size }
+        }
         if tool == .lens && !item.hasDepth || tool == .lab && !edit.hasLab { tool = .film }
         loadedFor = item.id
     }
@@ -326,23 +395,64 @@ struct PhotoPager: View {
         }
     }
 
-    /// Develops a push/pull that hadn't settled yet when its frame, tool or the app was left.
-    private func settle() {
-        guard takingBack != loadedFor, let left = model.roll.item(id: loadedFor), left.hasNegative else { return }
+    /// Develops what hadn't settled yet when its frame, tool or the app was left: a push/pull, or a film being tried.
+    /// Its value: when a film that was being tried is on the print.
+    @discardableResult
+    private func settle() -> Task<String?, Never>? {
+        guard takingBack != loadedFor, let left = model.roll.item(id: loadedFor), left.hasNegative else { return nil }
         var e = model.latestEdit(for: left)
-        guard edit.push != e.push else { return }
-        e.push = edit.push
-        model.edit(left.id, to: e)
+        guard Self.unsettled(edit, e) else { return nil }
+        e.push = edit.push; e = e.taking(.crop, from: edit)
+        guard edit.stockID != e.stockID else { model.edit(left.id, to: e); return nil }
+        e = e.taking(.film, from: edit)
+        let id = left.id, mine = changes, kept = model.keepFilm(e, on: id)
+        Task {
+            guard let problem = await kept.value else {
+                // Closed before it was kept: the roll says so.
+                if model.frameOpen == nil, let name = FilmStock.with(id: e.stockID)?.name { model.offerUndo(id, what: "Photo kept on \(name)") }
+                return
+            }
+            guard loadedFor == id, changes == mine else {
+                if message?.of == id { say(problem); Feedback.refused() }          // it was said to be kept
+                return
+            }
+            load(); say(problem); Feedback.refused()
+        }
+        return kept
+    }
+
+    /// Settles. The film the photo is kept on by that, if it wasn't on it.
+    private func keeps() -> String? {
+        let film = edit.stockID, was = model.roll.item(id: loadedFor)?.stockID
+        return settle() != nil && film != was ? FilmStock.with(id: film)?.name : nil
+    }
+
+    private static func unsettled(_ shown: FrameEdit, _ asked: FrameEdit) -> Bool {
+        shown.push != asked.push || shown.stockID != asked.stockID || shown.changed(.crop, since: asked)
     }
 
     private func undo() {
         guard let item else { return }
         Feedback.selection()
-        // A push/pull that hasn't settled is simply dropped.
-        if edit.push != model.latestEdit(for: item).push { load(); say("Undone."); return }
+        // What hasn't settled is simply dropped.
+        if Self.unsettled(edit, model.latestEdit(for: item)) { load(); say("Undone"); return }
         let work = model.takeBack(item.id)
         load()                                  // what was dropped is gone from the tools at once
         goBack(item.id) { try await work.value }
+    }
+
+    /// Takes back what was kept on a photo that was swiped away from.
+    private func undo(of id: String) {
+        Feedback.selection()
+        message = nil
+        let work = model.takeBack(id)
+        Task {
+            let said: String
+            do { said = try await work.value } catch { said = error.localizedDescription }
+            if !model.isDeveloping(id) { model.flushPhotos([id]) }
+            if loadedFor == id { load() }
+            say(said)
+        }
     }
 
     /// Undo and Back to original: changes the frame, then shows its settings in the tools.
@@ -370,7 +480,7 @@ struct PhotoPager: View {
         say("Deleting…", stays: true)
         Task {
             // If Photos said no, nothing was deleted: stay on the frame and say so.
-            if await model.deleteEverywhere([item]) { say(nil); moveOn() } else { say("Nothing deleted") }
+            if await model.deleteEverywhere([item]) { say(nil); moveOn() } else { say("Nothing was deleted") }
         }
     }
 
@@ -402,6 +512,7 @@ struct PhotoPager: View {
             selection = model.roll.items.first?.id ?? selection
         case "change": use(edit.stockID == "coast" ? "honey" : "coast")
         case "changed": use(edit.stockID == "coast" ? "honey" : "coast"); try? await Task.sleep(for: .seconds(4)); compare(false)
+        case "try": tryOn(UserDefaults.standard.string(forKey: "on") ?? "memory")
         case "say": say("Saved to Photos", stays: true)
         case "delete": deleteCurrent(everywhere: false)
         default: break
@@ -482,25 +593,29 @@ private struct PhotoLabels: View {
     }
 }
 
-/// Which film, and when. While editing, the film's name is a way to change it.
+/// Which film, and when. The other films are beside it, to see the photo on; while editing, they're among the tools.
 private struct PhotoCaption: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.dynamicTypeSize) private var size
     let viewing: Viewing
     let open: String
+    /// The open photo's settings as they're shown, and the film it was taken on.
+    let edit: FrameEdit?, takenOn: String
     let editing: Bool, comparing: Bool
-    let choose: () -> Void, compare: (Bool) -> Void, info: () -> Void
+    let tryOn: (String) -> Void
+    let compare: (Bool) -> Void, info: () -> Void
 
     var body: some View {
         // The photo under the finger, before it's the one that's open.
         let id = viewing.passing ?? open, item = model.roll.item(id: id)
         HStack(spacing: Space.xs) {
-            if let item { film(item) } else {
+            if let item, !editing, item.hasNegative { films(item).transition(.swap) } else if let item { film(item).transition(.swap) } else {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("New photo").font(Theme.heading).foregroundStyle(Theme.label)
                     Text("Just taken").font(Theme.note).foregroundStyle(Theme.soft)
                 }
             }
-            Spacer(minLength: Space.s)
+            Spacer(minLength: 0)
             if editing, item?.hasNegative == true {
                 Disc(symbol: comparing ? "circle.righthalf.filled" : "circle.lefthalf.filled", on: comparing)
                     .gesture(DragGesture(minimumDistance: 0).onChanged { _ in compare(true) }.onEnded { _ in compare(false) })
@@ -508,30 +623,40 @@ private struct PhotoCaption: View {
                     .accessibilityValue(comparing ? "On" : "Off")
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAction { compare(!comparing) }
+                    .transition(.swap)
             }
             if !editing, item != nil {
-                Button(action: info) { Disc(symbol: "info") }.accessibilityLabel("Details")
+                Button(action: info) { Disc(symbol: "info") }.accessibilityLabel("Details").transition(.swap)
             }
         }
         .buttonStyle(.press)
         .frame(minHeight: 48)
     }
 
+    private func films(_ item: RollItem) -> some View {
+        let shown = item.id == open ? edit : nil, on = shown?.stockID ?? item.stockID, changed = shown != nil && takenOn != on
+        let first = FilmStock.with(id: takenOn)?.name, when = Self.when(item.date)
+        return VStack(alignment: .leading, spacing: 7) {
+            PhotoFilms(films: FilmStock.choices(also: [shown == nil ? nil : takenOn, item.stockID, on].compactMap(\.self)), on: on, passing: viewing.passing != nil, use: tryOn)
+            Text(changed && first != nil ? "Taken on \(first!) · \(when)" : when)
+                .font(Theme.note).foregroundStyle(Theme.soft).lineLimit(size.isAccessibilitySize ? 2 : 1).minimumScaleFactor(0.75)
+                .allowsHitTesting(false)
+        }
+    }
+
     private func film(_ item: RollItem) -> some View {
-        let film = model.stock(for: item)?.displayName ?? "Deleted film", canChange = editing && item.hasNegative
-        return Button(action: canChange ? choose : info) {
+        // The one it's on now, though it may still be developing.
+        let new = item.id == open && edit?.stockID != item.stockID ? edit.flatMap { FilmStock.with(id: $0.stockID) } : nil
+        let film = (new ?? model.stock(for: item))?.displayName ?? "Deleted film"
+        return Button(action: info) {
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 5) {
-                    Text(film).font(Theme.heading).lineLimit(1).minimumScaleFactor(0.7)
-                    if canChange { Image(systemName: "chevron.up.chevron.down").font(.system(size: 9, weight: .bold)).accessibilityHidden(true) }
-                }
-                .foregroundStyle(canChange ? Theme.caramel : Theme.label)
-                Text(Self.when(item.date)).font(Theme.note).foregroundStyle(Theme.soft).lineLimit(1).minimumScaleFactor(0.8)
+                Text(film).font(Theme.heading).foregroundStyle(Theme.label).lineLimit(1).minimumScaleFactor(0.7)
+                Text(Self.when(item.date)).font(Theme.note).foregroundStyle(Theme.soft).lineLimit(size.isAccessibilitySize ? 2 : 1).minimumScaleFactor(0.8)
             }
             .fingertip()
         }
         .accessibilityLabel("Film: \(film). \(Self.when(item.date))")
-        .accessibilityHint(canChange ? "Shows this photo on every film" : "Shows how it was taken")
+        .accessibilityHint("Shows how it was taken")
     }
 
     /// "Fri, Dec 18 at 3:30 PM", with the year when it isn't this one.

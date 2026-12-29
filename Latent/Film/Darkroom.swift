@@ -70,7 +70,7 @@ actor Darkroom {
             // the capture's depth, so Photos' own Portrait controls work on it. Uncropped too: Photos only lets you
             // re-focus a portrait that shows the whole frame. The roll keeps the crop; Photos can crop again.
             var plain = options
-            plain.portraitLens = nil; plain.frame = .none; plain.aspect = nil; plain.cropShift = nil
+            plain.portraitLens = nil; plain.frame = .none; plain.aspect = nil; plain.cropShift = nil; plain.crop = nil
             if let cg = try? printImage(scene, stock: stock, options: plain, clock: &clock) {
                 let styles = stylesInPhotos ? StylesExport.makerApple : [:]
                 photosCopy = PortraitExport.heic(print: cg, capture: data, makerApple: styles)
@@ -117,7 +117,7 @@ actor Darkroom {
     func developPanorama(_ scenes: [CIImage], sceneReferred: Bool, focal35: Double?, metadata: [String: Any],
                          stock: FilmStock, options: DevelopOptions) throws -> DevelopResult {
         var o = options
-        o.aspect = nil; o.cropShift = nil; o.portraitLens = nil
+        o.aspect = nil; o.cropShift = nil; o.crop = nil; o.portraitLens = nil
         return try develop(stitch(scenes, sceneReferred: sceneReferred, focal35: focal35, metadata: metadata), stock: stock, options: o)
     }
 
@@ -285,10 +285,15 @@ actor Darkroom {
         guard let stored = CIImage(data: negative) else { throw DarkroomError.decode }
         let e = NegativeCodec.decode(stored, format: recipe.negativeFormat).extent
         var o = recipe
-        o.aspect = .r3x2; o.cropShift = nil; o.lightLeak = nil
+        o.aspect = .r3x2; o.cropShift = nil; o.crop = nil; o.lightLeak = nil
         let image = try preview(negative: negative, recipe: o, stock: stock, maxPixel: maxPixel)
         let full = FilmPipeline.cropRect(e, to: .r3x2)
-        let chosen = FilmPipeline.cropRect(e, to: recipe.aspect, shift: recipe.cropShift ?? 0).intersection(full)
+        var chosen = FilmPipeline.cropRect(e, to: recipe.aspect, shift: recipe.cropShift ?? 0).intersection(full)
+        if let crop = recipe.crop {
+            // Marked upright, as with a pencil: the sheet shows the film as it is.
+            let g = CropGeometry(negative: e.size, aspect: recipe.aspect, crop: crop)
+            chosen = CGRect(x: e.midX + g.centre.x - g.size.width / 2, y: e.midY - g.centre.y - g.size.height / 2, width: g.size.width, height: g.size.height).intersection(full)
+        }
         guard !chosen.isNull, chosen.width * chosen.height < full.width * full.height * 0.97 else { return (image, nil) }
         let mark = CGRect(x: (chosen.minX - full.minX) / full.width, y: (full.maxY - chosen.maxY) / full.height,
                           width: chosen.width / full.width, height: chosen.height / full.height)
@@ -323,7 +328,7 @@ actor Darkroom {
     static func sampleOptions(_ recipe: DevelopOptions?, film: FilmStock, strength: Double, grain: Double = 0.7) -> DevelopOptions {
         var o = recipe ?? DevelopOptions()
         if recipe == nil { o.sceneReferred = false; o.negativeFormat = nil }
-        o.aspect = .r1x1; o.cropShift = nil; o.portraitLens = nil; o.lightLeak = nil; o.expired = nil; o.customStock = nil
+        o.aspect = .r1x1; o.cropShift = nil; o.crop = nil; o.portraitLens = nil; o.lightLeak = nil; o.expired = nil; o.customStock = nil
         o.strength = strength
         // Grain is never drawn finer than a pixel, so on a print this small it comes out coarser than on the photo. With 0.7 of it, the
         // pictures are closest to full-size prints shrunk to the same size (Physical Gold's grain is right as it is).
@@ -538,7 +543,11 @@ enum NegativeCodec {
 
 /// Per-stage develop timings, printed when the app is launched with `-timing`.
 struct Stopwatch {
+    #if DEBUG || DEVTOOLS
     static let enabled = ProcessInfo.processInfo.arguments.contains("-timing")
+    #else
+    static let enabled = false
+    #endif
     private let name: String
     private let start = Date()
     private var last = Date()

@@ -10,9 +10,9 @@ An iPhone camera that works like a film camera. You choose a film, take the phot
 
 Caramel has five films: Gold 200, Memory, Pine, Clear and Press (black and white). Pine, Clear and Press are looks tuned by eye, and Memory is fitted to color data Fujifilm publishes. One goes much further: **Gold 200 is a simulation of the Kodak film** (called Physical Gold in the code), built from the film's own datasheet.
 
-![Three screens from Latent: the camera with a row of film stocks under the viewfinder, a frame being developed on a film called Peach, and a roll of 27 frames.](docs/app.png)
+![Three screens: the camera with five film boxes under the viewfinder, a photo being edited with a row of films to print it on, and the same photo in the crop tool with a wheel to straighten it.](docs/app.png)
 
-<sub>Screens from Latent, before the December 2026 redesign.</sub>
+<sub>In the simulator, which has a drawn scene in place of a camera.</sub>
 
 ## Simulating a real film
 
@@ -57,6 +57,8 @@ There were 27 until December 2026. Five was easier to choose from, so the rest w
 ## What else it does
 
 - **Capture:** ProRAW, 48 MP, single-frame Bayer RAW, double exposures and stitched panoramas
+- **Try another film:** tap a film's name under a photo to see the photo on it
+- **Crop:** pinch to get closer, straighten, turn, or pick another shape
 - **Develop again any time:** change the film, exposure, crop, grain, light leaks or date stamp from the saved negative, and undo it or go back to the first print
 - **Portraits:** Portrait photos you import keep their depth, so lens blur and focus can change later
 - **Around the phone:** Apple Watch shutter, Home Screen photo widget and Control Center button
@@ -79,7 +81,7 @@ The simulator has no camera, so the viewfinder shows a drawn test scene, the one
 <details>
 <summary><b>How the code is organized</b></summary>
 
-About 27,000 lines of Swift, plus 1,500 lines of Python for the film model.
+About 29,000 lines of Swift, plus 1,500 lines of Python for the film model.
 
 | Path | What's there |
 |---|---|
@@ -88,7 +90,7 @@ About 27,000 lines of Swift, plus 1,500 lines of Python for the film model.
 | `Latent/Storage/` | The roll, negatives and recipes, and syncing with Photos |
 | `Latent/UI/` | Camera, roll, editing and settings, in SwiftUI |
 | `LatentWatch/`, `LatentControls/` | Apple Watch app, widget and Control Center button |
-| `LatentTests/` | More than 300 tests |
+| `LatentTests/` | More than 370 tests |
 | `tools/film/` | The Python model of Kodak Gold 200 |
 | `tools/lookbook.sh` | Renders sample photos on every film, to compare looks before and after a change |
 

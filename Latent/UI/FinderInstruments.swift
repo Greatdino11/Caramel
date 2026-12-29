@@ -36,67 +36,19 @@ struct GridShape: Shape {
     }
 }
 
-/// What's printed along the edge of the film: its name, and the number of the photo about to be taken. It winds on with the film.
-struct EdgePrint: View, Animatable {
-    /// Which photo is in the gate; between two of them while the film winds on.
-    var position: Double
-    /// How many of those turns were for changing the film, not for a photo.
-    let loads: Int
-    var frame: CGRect
-    let film: String
-    var animatableData: AnimatablePair<Double, CGRect.AnimatableData> {
-        get { .init(position, frame.animatableData) }
-        set { position = newValue.first; frame.animatableData = newValue.second }
-    }
-
-    var body: some View {
-        Canvas { ctx, size in
-            let side = frame.minX, top = frame.minY
-            guard side >= 13 || top >= 40 else { return }
-            let along = side >= 13 ? size.height : size.width          // the length of film in sight: one photo
-            func print(_ text: String, at place: Double, left: Bool) {
-                let t = (place - position) * along
-                guard abs(t) < along * 0.5 + 60 else { return }
-                let mark = ctx.resolve(Text(text).font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundColor(Self.ink))
-                var c = ctx
-                if side >= 13 {
-                    let in_ = min(side / 2, 14)
-                    c.translateBy(x: left ? frame.minX - in_ : frame.maxX + in_, y: size.height / 2 + t)
-                    c.rotate(by: .degrees(-90))
-                } else {
-                    guard left else { return }
-                    c.translateBy(x: size.width / 2 + t, y: frame.minY - 13)
-                }
-                c.draw(mark, at: .zero)
-            }
-            let n = Int(position.rounded(.down))
-            for i in (n - 1)...(n + 2) where i > 0 {
-                let number = max(1, i - loads), i = Double(i)
-                if side >= 13 {
-                    print("▸ \(number)", at: i + 0.26, left: true)
-                    print("▸ \(number)A", at: i - 0.26, left: true)
-                    print(film, at: i, left: false)
-                } else {
-                    print("▸ \(number)", at: i - 0.38, left: true)      // clear of the meter
-                    print(film, at: i - 0.14, left: true)
-                }
-            }
-        }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-
-    /// The dull gold of a print on black film.
-    private static let ink = Color(red: 0.60, green: 0.52, blue: 0.42)
-}
-
-/// The shutter: a curtain falls past the picture.
+/// The shutter: a curtain falls past the picture. `taken`: the frame it covers is taken away at once, and `ShotFlight` draws both.
 struct Curtain: View {
     let tick: Int
     let height: CGFloat
-    @Environment(\.accessibilityReduceMotion) private var still
+    var taken = false
+    private var still: Bool { Motion.isReduced }
 
     var body: some View {
+        // Always there: one that was put in only now wouldn't notice the tick it came with.
+        curtain.opacity(taken ? 0 : 1)
+    }
+
+    @ViewBuilder private var curtain: some View {
         if still {
             Color.black.keyframeAnimator(initialValue: 0.0, trigger: tick) { v, dark in v.opacity(dark) } keyframes: { _ in
                 MoveKeyframe(0.75)
@@ -197,7 +149,7 @@ struct LevelLine: View {
         .animation(.easeInOut(duration: 0.4), value: settled)
         .animation(Motion.fade, value: quiet)
         .onChange(of: tilt, initial: true) {
-            if latch.update(tilt), !quiet { Feedback.click(.rest) }
+            if latch.update(tilt), !quiet { Feedback.level() }
         }
         .task(id: level) {
             // Level for a while: it has said so, and steps back.
@@ -329,7 +281,7 @@ private struct MeterNeedle: Shape {
 /// The self-timer, large enough to read from where the group is standing.
 struct CountdownView: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.accessibilityReduceMotion) private var still
+    private var still: Bool { Motion.isReduced }
     let frame: CGRect
 
     var body: some View {
@@ -340,16 +292,26 @@ struct CountdownView: View {
                     .foregroundStyle(Theme.cream)
                     .shadow(color: .black.opacity(0.55), radius: 14)
                     .rotationEffect(model.orientation.angle)
-                    .transition(still ? .opacity : .asymmetric(insertion: .scale(scale: 1.35).combined(with: .opacity),
-                                                              removal: .scale(scale: 0.8).combined(with: .opacity)))
+                    .modifier(Leader(still: still))
                     .id(n)
                     .onAppear { AccessibilityNotification.Announcement("\(n)").post() }
             }
         }
-        .animation(.spring(duration: 0.24, bounce: 0), value: model.countdown)
+        .animation(.linear(duration: 0.06), value: model.countdown)
         .position(x: frame.midX, y: frame.midY)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+}
+
+/// As on the leader of a film: each number is simply there, and draws back evenly for as long as it lasts.
+private struct Leader: ViewModifier {
+    let still: Bool
+    @State private var far = false
+    func body(content: Content) -> some View {
+        content.scaleEffect(still ? 1 : far ? 0.84 : 1.08)
+            .onAppear { withAnimation(.linear(duration: 1)) { far = true } }
+            .transition(.opacity)
     }
 }
 
@@ -372,7 +334,7 @@ struct ExposingView: View {
                         Text("\(left)")
                             .font(.system(size: side * 0.46, weight: .bold, design: .rounded)).foregroundStyle(Theme.cream)
                             .contentTransition(.numericText(countsDown: true))
-                            .animation(Motion.snap, value: left)
+                            .animation(Motion.quiet, value: left)
                     }
                     .frame(width: side, height: side)
                     Text("Hold still").font(Theme.heading).foregroundStyle(Theme.cream)

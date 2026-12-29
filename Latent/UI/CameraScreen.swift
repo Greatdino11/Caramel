@@ -6,14 +6,24 @@ struct CameraScreen: View {
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var scenePhase
     @State private var finder = Finder()
-    @State private var showSettings = false
     @State private var showWelcome = false
     @State private var showRoll = false
     @State private var openLatest = true
     @State private var showLook = false
-    /// Settings was pressed in the options: it opens once they're out of the way.
-    @State private var wantsSettings = false
-    @State private var showFilms = false
+    /// The options have made way for Settings, in the same sheet.
+    @State private var inSettings = false
+    /// How far down the screen that sheet starts.
+    @State private var lookTop: CGFloat?
+    /// It has come to rest there: where it's going is known before it has arrived.
+    @State private var lookRests = false
+    @State private var films = FilmsLift()
+    /// Where the row of films starts, on the screen.
+    @State private var filmRow: CGFloat = 0
+    /// The exposure dial is where the films are.
+    @State private var dialOut = false
+    @GestureState private var swiping = false
+    /// This swipe is lifting the page of films. Nil: it hasn't gone far enough to tell.
+    @State private var lifting: Bool?
     @State private var showSheet: ReadySheet?
     /// A sheet is being pulled down: the camera can start waking up behind it.
     @State private var sheetGoing = false
@@ -23,7 +33,7 @@ struct CameraScreen: View {
     private struct ReadySheet: Identifiable { let url: URL; var id: URL { url } }
 
     /// The viewfinder can't be seen.
-    private var covered: Bool { showRoll || ((showSettings || showFilms || showSheet != nil) && !sheetGoing) }
+    private var covered: Bool { showRoll || (films.isUp && !films.isGoing) || ((showLook && inSettings || showSheet != nil) && !sheetGoing) }
 
     var body: some View {
         GeometryReader { geo in
@@ -42,6 +52,21 @@ struct CameraScreen: View {
                 Color.clear.contentShape(Rectangle()).onTapGesture { showLook = false }.accessibilityHidden(true)
             }
         }
+        .overlay {
+            // The drawer isn't quite as wide as the screen: beside it there's the camera's body, not slivers of the scene. The scene fades out along
+            // the drawer's round corners.
+            if let lookTop {
+                HStack { besideLook; Spacer(); besideLook }
+                    .padding(.top, lookTop).ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
+                    .opacity(showLook && lookRests ? 1 : 0).animation(showLook && lookRests ? .easeOut(duration: 0.2) : nil, value: showLook && lookRests)
+            }
+        }
+        .task(id: lookTop) {
+            lookRests = false
+            guard lookTop != nil else { return }
+            try? await Task.sleep(for: .seconds(0.45))
+            if !Task.isCancelled { lookRests = true }
+        }
         .overlay(alignment: .top) { JustDeleted() }
         .overlay {
             // Not behind the roll, where it would come up with nobody looking.
@@ -51,15 +76,18 @@ struct CameraScreen: View {
             }
         }
         .overlay(alignment: .top) { messages }
+        // The page of films comes up out of their row, under the finger.
+        .overlay { if films.isReady || films.isOut { FilmsDrawer(films: films, row: filmRow) } }
+        .task { try? await Task.sleep(for: .seconds(1.5)); if !Task.isCancelled { films.on = { model.prefs.film.id }; films.prepare(); films.board.prepare() } }
+        .onChange(of: swiping) { if !swiping, lifting != nil { lifting = nil; films.drop() } }
         .persistentSystemOverlays(.hidden)
         .statusBarHidden()
-        .sheet(isPresented: $showSettings) { SettingsView().toasts().modifier(Pulled(going: $sheetGoing)) }
-        .sheet(isPresented: $showLook, onDismiss: { if wantsSettings { wantsSettings = false; showSettings = true } }) {
-            LookDrawer { wantsSettings = true; showLook = false }.presentationBackgroundInteraction(.enabled)
-        }
-        .sheet(isPresented: $showFilms) {
-            FilmPicker(current: model.prefs.film.id) { model.prefs.selectedStockID = $0 }
-                .toasts().modifier(Pulled(going: $sheetGoing))
+        .sheet(isPresented: $showLook, onDismiss: { inSettings = false; lookTop = nil }) {
+            OptionsSheet(inSettings: $inSettings).modifier(Pulled(going: $sheetGoing))
+                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY.rounded() } action: {
+                    // Sent all the way up, it's said to be there before it is: what's beside it is only seen lower down.
+                    if $0 > 150 { lookTop = $0 }
+                }
         }
         .sheet(item: $showSheet) { ContactSheetView(url: $0.url).toasts().modifier(Pulled(going: $sheetGoing)) }
         // Over the camera rather than presented on top of it: the shutter works the moment the roll starts to go, and a photo can fly to its place.
@@ -92,8 +120,8 @@ struct CameraScreen: View {
             case "photo": showRoll = true
             case "grid", "select", "double": openLatest = false; showRoll = true
             case "look": showLook = true
-            case "films": showFilms = true
-            case "settings": showSettings = true
+            case "films": films.open()
+            case "settings": inSettings = true; showLook = true
             case "reveal": model.reveal = model.roll.items.first
             case "welcome": model.prefs.onboarded = false
             case "widgets": await WidgetGallery.show()
@@ -121,12 +149,18 @@ struct CameraScreen: View {
         }
         .onChange(of: model.prefs.selectedStockID) { RemoteShutter.shared.publish() }
         .onChange(of: model.notice) { if model.notice != nil { finder.hush() } }
-        .onChange(of: covered) { _, covered in model.viewfinderCovered = covered }
-        .onChange(of: showSettings || showFilms || showSheet != nil) { sheetGoing = false }
+        .onChange(of: covered) { _, covered in finder.comparing = films.isUp && !showRoll; model.viewfinderCovered = covered }
+        .onChange(of: showLook && inSettings || showSheet != nil) { sheetGoing = false }
         .onChange(of: model.sheets.problem) { _, problem in if let problem, !showRoll { model.show("The contact sheet couldn't be made. \(problem)") } }
         .alert("That didn't work", isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(model.errorMessage ?? "") }
+        // Not over a photo that's being looked at: when there's only the camera again.
+        .alert("Your photos can go to Photos too", isPresented: Binding(get: { model.explainPhotos && !model.viewfinderCovered && model.reveal == nil }, set: { _ in })) {
+            Button("Continue") { model.photosExplained() }
+        } message: {
+            Text("Caramel keeps every photo on its own roll. If you allow it in the next question, each one is also saved in the Photos app and kept up to date there.")
+        }
         // Waits until the roll or settings is closed: an alert can't show underneath them.
         .alert("Photos is off for Caramel", isPresented: Binding(get: { model.tellPhotosIsOff && !model.viewfinderCovered },
                                                                  set: { if !$0 { model.tellPhotosIsOff = false } })) {
@@ -147,29 +181,42 @@ struct CameraScreen: View {
 }
 
 private extension CameraScreen {
+    private var besideLook: some View {
+        Theme.shell
+            .mask {
+                VStack(spacing: 0) {
+                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: Radius.sheet)
+                    Color.black
+                }
+            }
+            .frame(width: Radius.sheet + 12)
+    }
+
     /// `ears`: the height of the strip beside the island or the notch, if there is one. Nothing goes there: it's out of reach.
     func back(ears: CGFloat?, short: Bool) -> some View {
-        @Bindable var model = model
-        return VStack(spacing: 0) {
+        VStack(spacing: 0) {
             Color.clear.frame(height: ears.map { short ? $0 : $0 + 4 } ?? Space.s)
             Viewfinder(quiet: showLook || model.reveal != nil) { showLook = true }
+                .padding(.horizontal, Space.xs)
                 .layoutPriority(1)
             VStack(spacing: 0) {
-                LoadedFilm { showFilms = true }
-                    .padding(.horizontal, Space.edge)
-                    .padding(.top, short ? 0 : 2)
-                StockStrip()
+                HStack(spacing: 0) {
+                    if !dialOut { CompareFilms { films.open() }.transition(.opacity) }
+                    Spacer(minLength: 0)
+                    ExposureKey(out: $dialOut)
+                }
+                .padding(.horizontal, Space.edge)
+                .padding(.top, short ? 0 : 2)
+                StockStrip(quiet: films.isOut, films: films)
+                    .modifier(DrumFace(turn: dialOut ? -1 : 0)).allowsHitTesting(!dialOut).accessibilityHidden(dialOut)
+                    .overlay { if dialOut { CameraDial(out: $dialOut).transition(.modifier(active: DrumFace(turn: 1), identity: DrumFace(turn: 0))) } }
                     .opacity(showLook ? 0 : 1)              // it goes from edge to edge, and the drawer doesn't quite: its ends would stick out
                     .animation(Motion.fade, value: showLook)
             }
             .contentShape(Rectangle())
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { filmRow = $0 }
             .simultaneousGesture(compareSwipe)
-            ExposureDial(value: $model.exposure)
-                .frame(height: 46)
-                .disabled(model.captureBusy)            // moved mid-panorama, the frames wouldn't match
-                .opacity(model.captureBusy ? 0.4 : 1)
-                .padding(.top, short ? 2 : 6)
-            ControlDeck(openRoll: { withAnimation(Motion.fade) { showRoll = true } })
+            ControlDeck(quiet: showLook || films.isOut, openRoll: { withAnimation(Motion.fade) { showRoll = true } })
                 .padding(.horizontal, Space.edge)
                 .padding(.top, short ? 2 : 6)
                 .padding(.bottom, 10)
@@ -179,12 +226,19 @@ private extension CameraScreen {
         .ignoresSafeArea(.container, edges: ears == nil ? [] : .top)
     }
 
-    /// Up, as the arrow beside "Compare" points.
+    /// Up, as the arrow beside "Compare films" points: the page comes along with the finger.
     private var compareSwipe: some Gesture {
-        DragGesture(minimumDistance: 18).onEnded { g in
-            let up = -g.predictedEndTranslation.height
-            if up > 60, up > abs(g.predictedEndTranslation.width) * 1.2 { showFilms = true }
-        }
+        DragGesture(minimumDistance: 8, coordinateSpace: .global)
+            .updating($swiping) { _, on, _ in on = true }
+            .onChanged { g in
+                let up = -g.translation.height
+                if lifting == nil { lifting = !dialOut && up > 0 && up > abs(g.translation.width) * 1.2 }
+                if lifting == true { films.drag(to: up) }
+            }
+            .onEnded { g in
+                if lifting == true { films.release(at: -g.translation.height, speed: -g.velocity.height) }
+                lifting = nil
+            }
     }
 
     /// What the camera says, one thing at a time, at the top of the picture, under the meter.
@@ -207,8 +261,8 @@ private extension CameraScreen {
             }
         }
         .padding(.top, 62).padding(.horizontal, Space.l)
-        .animation(Motion.move, value: model.notice)
-        .animation(Motion.move, value: ready)
+        .animation(Motion.glide, value: model.notice)
+        .animation(Motion.glide, value: ready)
         .animation(Motion.fade, value: covered)
     }
 
@@ -231,8 +285,10 @@ private extension CameraScreen {
         switch d.string(forKey: "finder") {
         case "countdown": model.timerSeconds = 10; model.capture()
         case "exposing": model.prefs.shutter = 16; model.capture()
+        case "dial": dialOut = true
         default: break
         }
+        if d.object(forKey: "lean") != nil { model.level.pose(d.double(forKey: "lean"), 0.2) }
         if d.bool(forKey: "allOn") { model.flash = .on; model.timerSeconds = 10; model.prefs.showGrid = true; model.prefs.panoMode = true }
         if let toast = d.string(forKey: "toast") { model.show(toast.replacingOccurrences(of: "_", with: " ")) }
         if let word = d.string(forKey: "word") { finder.say(word.replacingOccurrences(of: "_", with: " "), for: 60) }
@@ -265,7 +321,7 @@ private struct Pulled: ViewModifier {
 }
 
 extension CameraScreen {
-    private func uncover() { wantsSettings = false; showSettings = false; showLook = false; showFilms = false; showRoll = false; model.reveal = nil }
+    private func uncover() { showLook = false; films.close(); showRoll = false; model.reveal = nil }
 
     /// Launched by a test or demo script: skip the introduction.
     static var automated: Bool {

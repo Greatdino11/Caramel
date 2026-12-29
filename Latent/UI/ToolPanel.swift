@@ -4,7 +4,8 @@ enum DevelopTool: String, CaseIterable, Identifiable {
     case film = "FILM", light = "LIGHT", crop = "CROP", effects = "EFFECTS", lens = "LENS", lab = "LAB"
     var id: String { rawValue }
     /// As it's shown and spoken. The raw value is what "-tool LAB" asks for.
-    var name: String { rawValue.capitalized }
+    /// `light` goes by the name its dial has on the camera.
+    var name: String { self == .light ? "Exposure" : rawValue.capitalized }
 
     func symbol(_ on: Bool) -> String {
         switch self {
@@ -28,7 +29,7 @@ extension FrameEdit {
         case .effects: e.grain = o.grain; e.halation = o.halation; e.flare = o.flare; e.crisp = o.crisp; e.leak = o.leak; e.dust = o.dust; e.dateStamp = o.dateStamp
         case .lab: e.expired = o.expired; e.scanner = o.scanner
         case .lens: e.lens = o.lens; e.blur = o.blur; e.focus = o.focus
-        case .crop: e.aspect = o.aspect; e.cropShift = o.cropShift; e.border = o.border
+        case .crop: e.aspect = o.aspect; e.cropShift = o.cropShift; e.crop = o.crop; e.border = o.border
         }
         return e
     }
@@ -37,9 +38,10 @@ extension FrameEdit {
     func prints(like o: FrameEdit) -> Bool {
         func tidy(_ e: FrameEdit) -> FrameEdit {
             var t = e
-            for path in [\FrameEdit.strength, \.push, \.cropShift, \.leak, \.blur, \.focus, \.grain, \.flare, \.expired] {
+            for path in [\FrameEdit.strength, \.push, \.leak, \.blur, \.focus, \.grain, \.flare, \.expired] {
                 t[keyPath: path] = (t[keyPath: path] * 1000).rounded() / 1000 + 0          // + 0: no minus zero
             }
+            t.framing = t.framing.tidied
             if t.lens == nil { t.blur = 0; t.focus = 0 }
             return t
         }
@@ -70,6 +72,8 @@ struct ToolPanel: View {
     let settle: () -> Void
     /// Put away: nothing to see, but a change still being developed goes on showing on the photo.
     var away = false
+    /// The tools are there, if out of sight: making them takes a moment, and Edit mustn't wait for it.
+    @Binding var made: Bool
 
     /// The photo as it is on the roll, read once per print.
     @State private var paper: Paper?
@@ -89,12 +93,18 @@ struct ToolPanel: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            if !away {
-                ToolNames(tool: $tool, tools: tools, changed: Set(tools.filter(changed)), putBack: putBack).transition(.opacity)
-                chosen.transition(.opacity)
+            if made || !away {
+                ToolNames(tool: $tool, tools: tools, changed: Set(tools.filter(changed)), putBack: putBack)
+                chosen
             }
         }
         .frame(maxWidth: .infinity)
+        .fixedSize(horizontal: false, vertical: true)
+        // They come up with the photo, once what was there before is gone.
+        .opacity(away ? 0 : 1).animation(away ? Motion.swapOut : Motion.swapIn, value: away)
+        .offset(y: away && !Motion.isReduced ? 24 : 0)
+        .frame(height: away ? 0 : nil, alignment: .bottom)              // in their place from the start: it's the photo that makes room
+        .allowsHitTesting(!away).accessibilityHidden(away)
         .deckType()
         .onChange(of: item, initial: true) { old, new in
             if old.id != new.id { preview.clear() }
@@ -104,12 +114,17 @@ struct ToolPanel: View {
         .onChange(of: model.isActive) { if !model.isActive { preview.clear() } }
         .onDisappear { preview.clear(); QuickRoom.letGo() }
         .task(id: Resting(id: item.id, away: away)) {
-            rested = nil
-            guard !away else { return }
-            try? await Task.sleep(for: .milliseconds(300))
+            if rested != item.id { rested = nil } else if !away { return }
+            // Put away, only the films under the photo can be asked for: ready a little later, for a photo that's stayed on.
+            try? await Task.sleep(for: .milliseconds(away ? 800 : 300))
             guard !Task.isCancelled else { return }
-            rested = item.id
+            made = true
+            if !away { rested = item.id }
             if let paper, item.hasNegative { _ = try? await QuickRoom.scene(item.negativeURL, format: paper.recipe.negativeFormat) }
+            // One that's being looked at for longer may well be edited: it's there on every film by then.
+            guard away, !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
+            try? await Task.sleep(for: .milliseconds(500))
+            if !Task.isCancelled { rested = item.id }
         }
         .onChange(of: model.isDeveloping(item.id)) { _, busy in if busy { started = item } }
         .task(id: Printing(item: item, busy: model.isDeveloping(item.id))) { await swapForPrint() }
@@ -147,7 +162,16 @@ struct ToolPanel: View {
             case .lab:
                 LabTool(item: item, edit: $edit, rested: rested == item.id, print: paper?.edit, recipe: paper?.recipe, apply: apply, reset: reset)
             case .lens: LensTool(edit: $edit, standard: model.prefs.portraitLens, focusByItself: focusByItself, apply: apply, reset: reset)
-            case .crop: CropTool(edit: $edit, negativeSize: negativeSize, bordered: edit.border != .none || paper.map { $0.edit.border != .none || $0.first.border != .none } == true, apply: apply, reset: reset)
+            case .crop:
+                CropTool(edit: $edit, negativeSize: negativeSize, bordered: edit.border != .none || paper.map { $0.edit.border != .none || $0.first.border != .none } == true, apply: apply, reset: reset)
+                    .task(id: edit.framing.tilt) {
+                        // Develop once the wheel has settled.
+                        guard loadedFor == item.id else { return }
+                        try? await Task.sleep(for: .milliseconds(600))
+                        guard !Task.isCancelled, let now = model.roll.item(id: item.id), edit.changed(.crop, since: model.latestEdit(for: now)) else { return }
+                        apply()
+                    }
+                    .onDisappear { settle() }           // another tool, before it had
             }
         }
         .id(tool)
@@ -163,7 +187,7 @@ struct ToolPanel: View {
     private func putBack(_ t: DevelopTool) {
         guard here, let paper else { return }
         Feedback.click(.rest)
-        withAnimation(Motion.snap) { edit = edit.taking(t, from: paper.first) }
+        withAnimation(Motion.quiet) { edit = edit.taking(t, from: paper.first) }
         apply()
     }
 
@@ -192,7 +216,8 @@ struct ToolPanel: View {
 
     private func showChange() {
         guard here, let paper else { return }
-        if isPrinted { preview.clear(); return }
+        // Back to how it was while something else is still developing: the page keeps the last quick picture until that's done, so it needs this one.
+        if isPrinted, !model.isDeveloping(item.id) { preview.clear(); return }
         guard let film = edit.film(for: item, recipe: paper.recipe) else { return }
         preview.show(edit, of: item, recipe: paper.recipe, stock: film)
     }

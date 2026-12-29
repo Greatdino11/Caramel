@@ -10,7 +10,7 @@ extension View {
 /// the mid-tones follow, the shadows last, and the colour late.
 struct DevelopEffect: ViewModifier, Animatable {
     var progress: Double
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var reduceMotion: Bool { Motion.isReduced }
 
     var animatableData: Double {
         get { progress }

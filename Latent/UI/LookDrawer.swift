@@ -2,6 +2,35 @@ import SwiftUI
 
 // MARK: - Options
 
+/// The options, and Settings in the same sheet: it grows to the whole screen, and one makes way for the other.
+struct OptionsSheet: View {
+    @Binding var inSettings: Bool
+    @State private var height: PresentationDetent
+    /// Settings is there and all the way up: it has no half height.
+    @State private var stays: Bool
+
+    init(inSettings: Binding<Bool>) {
+        _inSettings = inSettings
+        _height = State(initialValue: inSettings.wrappedValue ? .large : .custom(LookHeight.self))
+        _stays = State(initialValue: inSettings.wrappedValue)
+    }
+
+    var body: some View {
+        ZStack {
+            if inSettings { SettingsView().toasts().transition(.swap) } else { LookDrawer(openSettings: enter).transition(.swap) }
+        }
+        .presentationDetents(stays ? [.large] : [.custom(LookHeight.self), .large], selection: $height)
+        .presentationDragIndicator(.visible)
+        .presentationBackgroundInteraction(inSettings ? .automatic : .enabled)
+        .preferredColorScheme(.dark)
+    }
+
+    private func enter() {
+        withAnimation(Motion.glide) { inSettings = true; height = .large }
+        Task { try? await Task.sleep(for: .seconds(0.6)); stays = inSettings }
+    }
+}
+
 /// The camera's one page of options: a print of the newest photo with the settings as they are, and everything that can be set for the next ones.
 /// Opened with the button in the corner of the viewfinder. Pulled up, the print grows.
 struct LookDrawer: View {
@@ -26,17 +55,14 @@ struct LookDrawer: View {
         .ignoresSafeArea(.container, edges: .bottom)
         .onChange(of: now) { if undoing?.after != now { undoing = nil } }
         .onDisappear { live.stop() }
-        .presentationDetents([.custom(LookHeight.self), .large])
-        .presentationDragIndicator(.visible)
         // Not glass: its small words have to be read, and the print judged, over any scene.
-        .presentationBackground(Theme.body)
-        .presentationCornerRadius(Radius.sheet)
+        .asSheet()
         .preferredColorScheme(.dark)
     }
 
     private func reset(_ now: LookSettings, to plain: LookSettings) {
         Feedback.click(.rest)
-        withAnimation(Motion.snap) {
+        withAnimation(Motion.quiet) {
             plain.set(model)
             undoing = (now, plain)
         }
@@ -46,7 +72,7 @@ struct LookDrawer: View {
     private func undo() {
         guard let before = undoing?.before else { return }
         Feedback.click(.rest)
-        withAnimation(Motion.snap) { before.set(model); undoing = nil }
+        withAnimation(Motion.quiet) { before.set(model); undoing = nil }
     }
 }
 
@@ -108,7 +134,7 @@ private struct PrintTable: View {
                 .frame(maxWidth: .infinity, maxHeight: tall ? nil : .infinity, alignment: .leading)
             }
             .frame(width: geo.size.width, height: geo.size.height)
-            .animation(Motion.snap, value: tall)
+            .animation(Motion.quiet, value: tall)
         }
         .onChange(of: asked(subject, film), initial: true) { _, asked in
             live.show(.init(photo: subject, film: film, options: asked.options))
@@ -130,8 +156,8 @@ private struct PrintTable: View {
                 Theme.panel.aspectRatio(1.5, contentMode: .fit)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 3))
-        .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(.white.opacity(0.14), lineWidth: 0.5))
+        .clipShape(RoundedRectangle(cornerRadius: Radius.print))
+        .overlay(RoundedRectangle(cornerRadius: Radius.print).strokeBorder(.white.opacity(0.14), lineWidth: 0.5))
         .overlay(alignment: .bottomTrailing) {
             if live.slow {
                 ProgressView().controlSize(.small).tint(.white).padding(6).background(.black.opacity(0.55), in: Circle()).padding(6).transition(.opacity)
@@ -170,7 +196,7 @@ private struct PrintTable: View {
             .background { LookPiece() }
             .fingertip()
         }
-        .buttonStyle(.press)
+        .buttonStyle(.press(.key))
         .opacity(canReset || canUndo ? 1 : 0)
         .disabled(!canReset && !canUndo)
         .animation(Motion.fade, value: canReset || canUndo)
@@ -233,7 +259,7 @@ private struct CameraOptions: View {
             }
             LookSlider(title: "Grain", value: $prefs.grainAmount, range: 0...2, step: 0.25, neutral: LookSettings.plain.grain, label: LookLabels.grain)
             LookSlider(title: "Flare", value: $prefs.flareAmount, range: 0...1.5, step: 0.1, neutral: LookSettings.plain.flare, label: LookLabels.flare)
-            LookChoice(title: "Shape", options: AspectRatio.allCases.map { ($0, $0.label) }, chosen: prefs.aspect) { shape in withAnimation(Motion.move) { prefs.aspect = shape } }
+            LookChoice(title: "Shape", options: AspectRatio.allCases.map { ($0, $0.label) }, chosen: prefs.aspect) { shape in withAnimation(Motion.heavy) { prefs.aspect = shape } }
                 .disabled(now.mode == .pano)
             Group {
                 LookChoice(title: "Timer", options: [(0, "Off"), (3, "3 s"), (10, "10 s")], chosen: now.timer) { model.timerSeconds = $0 }
@@ -273,7 +299,7 @@ private struct CameraOptions: View {
             }
             .frame(minHeight: Space.target).contentShape(Rectangle())
         }
-        .buttonStyle(.press(0.98))
+        .buttonStyle(.press)
         .accessibilityLabel("Settings")
         .overlay(alignment: .top) { Theme.line.frame(height: 1) }
         .padding(.top, Space.xs)
@@ -312,7 +338,7 @@ struct FinderBar: View {
     var body: some View {
         let on = LookSettings(model).said.filter { $0.setting != .flash || model.canFlash }
         HStack(spacing: 0) {
-            FinderKey(icon: "arrow.triangle.2.circlepath.camera", able: model.camera.hasFrontCamera && !model.captureBusy) {
+            FinderKey(icon: "arrow.triangle.2.circlepath.camera", turns: true, able: model.camera.hasFrontCamera && !model.captureBusy) {
                 if let busy = model.busyWord { finder.refuse(busy); return }
                 guard model.camera.hasFrontCamera else { finder.refuse("The camera isn't ready"); return }
                 finder.flip(model.camera)
@@ -325,13 +351,13 @@ struct FinderBar: View {
                 ScrollView(.horizontal, showsIndicators: false) { tags(on) }.scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             }
             .frame(maxWidth: .infinity)
-            FinderKey(icon: "slider.horizontal.3") { Feedback.selection(); open() }
+            FinderKey(icon: "switch.2") { Feedback.selection(); open() }
                 .accessibilityLabel("Options")
                 .accessibilityHint("Grain, flare, shape, timer, flash, panorama and settings")
         }
         .padding(.horizontal, 8)
         .deckType()
-        .animation(Motion.snap, value: on.map(\.words))
+        .animation(Motion.quiet, value: on.map(\.words))
     }
 
     private func tags(_ on: [(setting: LookSetting, words: String)]) -> some View {
@@ -353,7 +379,7 @@ struct FinderBar: View {
                         .floating(on: true)
                         .fingertip()
                     }
-                    .buttonStyle(.press)
+                    .buttonStyle(.press(.key))
                     .accessibilityLabel(LookSettings.spoken(item.setting, item.words))
                     .accessibilityHint("Turns it off")
                     .transition(.scale(scale: 0.8).combined(with: .opacity))
@@ -368,17 +394,21 @@ struct FinderBar: View {
 private struct FinderKey: View {
     @Environment(AppModel.self) private var model
     let icon: String
+    /// It turns once round, as long as the picture takes to turn over. Half a turn left the camera on it upside down.
+    var turns = false
     var able = true
     let action: () -> Void
+    @State private var presses = 0
 
     var body: some View {
-        Button(action: action) {
+        Button { if able { presses += 1 }; action() } label: {
             Image(systemName: icon).font(.system(.body, weight: .medium)).foregroundStyle(.primary).opacity(able ? 1 : 0.45)
+                .rotationEffect(.degrees(turns && !Motion.isReduced ? Double(presses) * 360 : 0)).animation(.timingCurve(0.45, 0, 0.12, 1, duration: 0.5), value: presses)
                 .upright(model.orientation.angle)
                 .frame(width: 42, height: 42)
                 .floating(in: Circle())
                 .fingertip()
         }
-        .buttonStyle(.press)
+        .buttonStyle(.press(.key))
     }
 }

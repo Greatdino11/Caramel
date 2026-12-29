@@ -54,7 +54,7 @@ enum Feedback {
     /// the light comes in; `shutterClosed` is the other half.
     static func shutter(slow: Bool = false) {
         openUntil = slow ? CACurrentMediaTime() + 60 : 0
-        Haptics.shared.stop(.advance); Haptics.shared.stop(.developing)
+        Haptics.shared.stop(.advance); Haptics.shared.stop(.caught); Haptics.shared.stop(.developing)
         feel(slow ? .open : .shutter)
     }
 
@@ -98,6 +98,12 @@ enum Feedback {
     static func land() { feel(.land) }
     /// Felt when it gets there, `seconds` from now.
     static func land(in seconds: Double) { if canBeFelt { Haptics.shared.play(.land, at: CACurrentMediaTime() + seconds) } }
+
+    /// The exposed frame has dropped into the roll. Not while light may still be falling on the next one.
+    static func caught(in seconds: Double) { if canBeFelt, !isOpen { Haptics.shared.play(.caught, at: CACurrentMediaTime() + seconds) } }
+
+    /// The phone is level. Never while light may still be falling: nothing the hand did asked for it.
+    static func level() { if !isOpen { feel(.level) } }
 
     static func success() { feel(.success) }
 

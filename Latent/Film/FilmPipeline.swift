@@ -7,7 +7,8 @@ import UIKit
 enum FilmPipeline {
     static func apply(stock: FilmStock, to scene: CIImage, options: DevelopOptions, cube: Data, context: CIContext, labEV: Double = 0,
                       cubeDimension: Int = LUT.dimension, depth: CIImage? = nil, sample: Bool = false) -> CIImage {
-        var img = crop(scene, to: options.aspect, shift: options.cropShift ?? 0)
+        let free = options.crop.map { CropGeometry(negative: scene.extent.size, aspect: options.aspect, crop: $0) }
+        var img = free?.cut(scene) ?? crop(scene, to: options.aspect, shift: options.cropShift ?? 0)
         let extent = img.extent
         let short = min(extent.width, extent.height)
 
@@ -32,7 +33,7 @@ enum FilmPipeline {
             let kx = de.width / d.width, ky = de.height / d.height
             let small = CGRect(x: de.minX + (r.minX - d.minX) * kx, y: de.minY + (r.minY - d.minY) * ky,
                                width: r.width * kx, height: r.height * ky)
-            let depthSmall = depth.cropped(to: small).transformed(by: CGAffineTransform(translationX: -small.minX, y: -small.minY))
+            let depthSmall = free?.cut(depth) ?? depth.cropped(to: small).transformed(by: CGAffineTransform(translationX: -small.minX, y: -small.minY))
             img = Portrait.blur(img, depth: depthSmall, lens: lens, amount: options.blurAmount ?? 0.6,
                                 focus: options.focusDepth ?? 0.8, extent: extent, short: short)
         }

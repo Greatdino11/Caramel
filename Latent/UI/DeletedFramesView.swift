@@ -43,7 +43,7 @@ struct DeletedFramesView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(selecting ? "Cancel" : "Select") {
                         Feedback.selection()
-                        withAnimation(Motion.snap) { selecting.toggle(); chosen = [] }
+                        withAnimation(Motion.quiet) { selecting.toggle(); chosen = [] }
                     }
                 }
             }
@@ -94,7 +94,7 @@ struct DeletedFramesView: View {
                 }
                 .overlay { if on { Rectangle().strokeBorder(Theme.caramel, lineWidth: 3) } }
         }
-        .buttonStyle(.press(0.97))
+        .buttonStyle(.press(.print))
         .zoomSource(base, in: space)
         .contextMenu {
             if !selecting {
@@ -139,18 +139,18 @@ struct DeletedFramesView: View {
         Feedback.land()
         Task {
             if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }      // it goes back to its place first, then leaves it
-            withAnimation(Motion.move) { back = done; chosen = []; selecting = false }
+            withAnimation(Motion.glide) { back = done; chosen = []; selecting = false }
             await load()
             AccessibilityNotification.Announcement(words(for: done)).post()
             try? await Task.sleep(for: .seconds(8))
-            if back == done { withAnimation(Motion.snap) { back = nil } }
+            if back == done { withAnimation(Motion.quiet) { back = nil } }
         }
     }
 
     private func erase(_ bases: [String]) {
         model.roll.erase(bases)
         Feedback.success()
-        withAnimation(Motion.snap) { chosen = []; selecting = false }
+        withAnimation(Motion.quiet) { chosen = []; selecting = false }
         Task { await load() }
     }
 
@@ -166,7 +166,7 @@ struct DeletedFramesView: View {
             Toast(text: words(for: done), button: "Undo", hint: "Undo putting back") {
                 model.undo(done)
                 Feedback.selection()
-                withAnimation(Motion.snap) { back = nil }
+                withAnimation(Motion.quiet) { back = nil }
                 Task { await load() }
             }
             .padding(.top, Space.s).padding(.horizontal, Space.edge)
@@ -175,7 +175,7 @@ struct DeletedFramesView: View {
 
     private func load() async {
         let now = await model.roll.trashed(), use = await model.roll.measured()
-        withAnimation(frames == nil ? nil : Motion.move) { (frames, room) = (now, use.deleted) }
+        withAnimation(frames == nil ? nil : Motion.glide) { (frames, room) = (now, use.deleted) }
     }
 
     // MARK: nothing here
@@ -292,7 +292,7 @@ private struct DeletedPhotoView: View {
                     Image(systemName: "trash").font(.system(size: 19, weight: .medium)).foregroundStyle(Theme.warning)
                         .frame(width: 54, height: 54).background(Theme.panel.shadow(Theme.rim), in: Circle())
                 }
-                .buttonStyle(.press).accessibilityLabel("Delete for good")
+                .buttonStyle(.press(.key)).accessibilityLabel("Delete for good")
                 .confirmationDialog(DeletedFramesView.question(1), isPresented: $confirm, titleVisibility: .visible) {
                     Button("Delete photo", role: .destructive) { if let at { dismiss(); delete(at) } }
                 } message: { Text(DeletedFramesView.warning(1)) }

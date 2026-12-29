@@ -49,8 +49,13 @@ final class Preferences {
     var saveLocation: Bool { didSet { d.set(saveLocation, forKey: "saveLocation") } }
     var haptics: Bool { didSet { d.set(haptics, forKey: "haptics") } }
     var advanceSound: Bool { didSet { d.set(advanceSound, forKey: "advanceSound") } }
+    /// Everything moves as it was made to, also with Reduce Motion on in the iPhone's settings. Off: Caramel does as the iPhone does.
+    var fullMotion: Bool { didSet { d.set(fullMotion, forKey: "fullMotion"); Motion.anyway = fullMotion } }
     /// Show each new frame developing full screen.
-    var bigReveal: Bool { didSet { d.set(bigReveal, forKey: "bigReveal") } }
+    var bigReveal: Bool { didSet { d.set(bigReveal, forKey: "bigReveal"); if !bigReveal { firstReveal = false } } }
+    /// The very first photo comes up full screen, whatever `bigReveal` says.
+    private var firstReveal: Bool { didSet { d.set(firstReveal, forKey: "firstReveal") } }
+    func reveals(first: Bool) -> Bool { bigReveal || first && firstReveal }
     /// Stocks the user made, while the app could do that. Photos may be on them.
     var customStocks: [CustomStock] {
         didSet {
@@ -104,18 +109,21 @@ final class Preferences {
         saveLocation = d.bool(forKey: "saveLocation")
         haptics = d.bool(forKey: "haptics")
         advanceSound = d.bool(forKey: "advanceSound")
+        fullMotion = d.bool(forKey: "fullMotion")
         // Existing users (who already have photos) skip the introduction.
         let hasRoll = (try? FileManager.default.contentsOfDirectory(atPath: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Roll").path))?.isEmpty == false
         let known = d.bool(forKey: "onboarded") || hasRoll
         onboarded = known
-        bigReveal = Self.bigReveal(in: d, isNew: !known)
+        bigReveal = Self.bigReveal(in: d)
+        firstReveal = Self.firstReveal(in: d, isNew: !known)
     }
 
-    /// The full-screen reveal: on for someone new to Latent. For anyone who already had photos it stays as they had it, or off if they never chose.
-    /// Written down the first time, because by the second launch nobody is new.
-    static func bigReveal(in d: UserDefaults, isNew: Bool) -> Bool {
-        if d.object(forKey: "bigReveal") == nil { d.set(isNew, forKey: "bigReveal") }
-        return d.bool(forKey: "bigReveal")
+    /// Every photo full screen: only for who asked for it. It stands between one photo and the next, and the thumbnail shows them coming up too.
+    static func bigReveal(in d: UserDefaults) -> Bool { d.bool(forKey: "bigReveal") }
+    /// The first photo full screen: for someone new. Written down the first time, because by the second launch nobody is new.
+    static func firstReveal(in d: UserDefaults, isNew: Bool) -> Bool {
+        if d.object(forKey: "firstReveal") == nil { d.set(isNew, forKey: "firstReveal") }
+        return d.bool(forKey: "firstReveal")
     }
 
     /// The film for the next photo.

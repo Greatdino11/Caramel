@@ -5,8 +5,10 @@ import SwiftUI
 /// Converts viewfinder points to the camera's device coordinates (for markers dragged in SwiftUI).
 final class PreviewPoints {
     fileprivate weak var view: PreviewView?
-    func devicePoint(for layerPoint: CGPoint) -> CGPoint? {
-        view?.previewLayer.captureDevicePointConverted(fromLayerPoint: layerPoint)
+    /// Where the live picture's corner is in the viewfinder: it may reach past its edges.
+    fileprivate var corner = CGPoint.zero
+    func devicePoint(for p: CGPoint) -> CGPoint? {
+        view?.previewLayer.captureDevicePointConverted(fromLayerPoint: CGPoint(x: p.x - corner.x, y: p.y - corner.y))
     }
 }
 
@@ -14,6 +16,7 @@ struct CameraPreview: UIViewRepresentable {
     /// Nil on the simulator: only the touches, over a picture drawn by someone else.
     let session: AVCaptureSession?
     var points: PreviewPoints? = nil
+    var corner = CGPoint.zero
     /// A finger is down here; nil when it's gone, or turns out to be doing something else.
     var onTouch: (_ layerPoint: CGPoint?) -> Void = { _ in }
     var onTap: (_ layerPoint: CGPoint, _ devicePoint: CGPoint) -> Void
@@ -35,7 +38,7 @@ struct CameraPreview: UIViewRepresentable {
     func updateUIView(_ v: PreviewView, context: Context) {
         v.onTouch = onTouch; v.onTap = onTap; v.onDoubleTap = onDoubleTap; v.onLongPress = onLongPress; v.onTwoFingerTap = onTwoFingerTap
         v.onPinch = onPinch
-        points?.view = v
+        points?.view = v; points?.corner = corner
     }
 }
 

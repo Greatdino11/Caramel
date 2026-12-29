@@ -11,6 +11,8 @@ struct ExposureDial: View {
     var range: ClosedRange<Int> = -2...2
     var name = "Exposure"
     var unit = "EV"
+    /// A finger is on it, or has left it.
+    var touched: (Bool) -> Void = { _ in }
 
     @State private var wheel = DialWheel()
     @GestureState private var held = false
@@ -44,6 +46,7 @@ struct ExposureDial: View {
             connect()
             if old == new { wheel.set(new * 3) } else if new != wheel.sent { wheel.run(to: new * 3, quietly: true) }
         }
+        .onChange(of: held) { touched(held) }
         .onChange(of: held) { if !held, grabbed != nil { grabbed = nil; wheel.release(speed: 0) } }     // taken away in the middle of a turn
         .onDisappear { wheel.stop() }
         .accessibilityElement(children: .ignore)
@@ -90,17 +93,133 @@ struct ExposureDial: View {
     }
 }
 
+// MARK: - Level
+
+/// The same wheel, for making a photo level: fifths of a degree, and it runs a long way.
+struct TiltDial: View {
+    @Binding var value: Double
+    @State private var wheel = DialWheel()
+    @GestureState private var held = false
+    @State private var grabbed: Double?
+    @State private var turned = false
+
+    static let per = 5
+    private static let pitch: CGFloat = 4, middle: CGFloat = 40
+
+    var body: some View {
+        WheelFace(wheel: wheel, held: held, pitch: Self.pitch, mark: Self.per, number: Self.per * 5, ridge: 5 / 3) { "\(abs($0) / Self.per)°" }
+            .overlay { GeometryReader { geo in Color.clear.contentShape(Rectangle()).gesture(turn(mid: geo.size.width / 2)) } }
+            .onChange(of: value, initial: true) { old, new in
+                connect()
+                if old == new { wheel.set(new * Double(Self.per)) } else if new != wheel.sent { wheel.run(to: new * Double(Self.per), quietly: true) }
+            }
+            .onChange(of: held) { if !held, grabbed != nil { grabbed = nil; wheel.release(speed: 0) } }
+            .onDisappear { wheel.stop() }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Straighten")
+            .accessibilityValue(Self.spoken(value))
+            .accessibilityAdjustableAction { wheel.step($0 == .increment ? Self.per : -Self.per) }
+            .accessibilityAction(named: "Back to 0") { wheel.run(to: 0) }
+    }
+
+    private func connect() {
+        let end = Int(FreeCrop.steepest) * Self.per
+        wheel.per = Self.per; wheel.give = 8; wheel.ends = -end...end
+        wheel.arrived = { value = $0 }
+    }
+
+    private func turn(mid: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 0)
+            .updating($held) { _, held, _ in held = true }
+            .onChanged { g in
+                if grabbed == nil { connect(); turned = false; grabbed = wheel.grab() }
+                if !turned, abs(g.translation.width) > 4 { turned = true }
+                if turned, let grabbed { wheel.turn(to: grabbed - g.translation.width / Self.pitch) }
+            }
+            .onEnded { g in
+                grabbed = nil
+                if turned { wheel.release(speed: -g.velocity.width / Self.pitch); return }
+                let side = g.startLocation.x - mid
+                wheel.tap(abs(side) < Self.middle ? 0 : side > 0 ? 1 : -1)
+            }
+    }
+
+    /// "2.4°"
+    static func label(_ v: Double) -> String { String(format: "%.1f°", abs(v)) }
+    static func spoken(_ v: Double) -> String { abs(v) < 0.05 ? "Not tilted" : "\(String(format: "%.1f", abs(v))) degrees \(v > 0 ? "clockwise" : "anticlockwise")" }
+}
+
+// MARK: - On the camera
+
+/// The exposure, beside "Compare films". Pressed, the dial takes the films' place; set to anything but 0, it says so for as long as it is.
+struct ExposureKey: View {
+    @Environment(AppModel.self) private var model
+    @Environment(Finder.self) private var finder
+    @Binding var out: Bool
+
+    var body: some View {
+        let set = model.exposure != 0
+        Button {
+            // Moved in the middle of a panorama, the frames wouldn't match.
+            if let busy = model.busyWord { finder.refuse(busy); return }
+            Feedback.selection()
+            withAnimation(Motion.isReduced ? Motion.fade : Motion.heavy) { out.toggle() }
+        } label: {
+            HStack(spacing: Space.xs) {
+                if out { Text("Done").frame(minWidth: Space.target, alignment: .trailing) } else {
+                    Image(systemName: "plusminus")
+                    Text(set ? ExposureDial.label(model.exposure) : "Exposure")
+                }
+            }
+            .font(Theme.button).foregroundStyle(set || out ? Theme.caramel : Theme.soft).fixedSize()
+            .opacity(model.captureBusy ? 0.45 : 1)
+            .fingertip()
+        }
+        .buttonStyle(.press)
+        .padding(.vertical, -6)
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+        .accessibilityLabel(out ? "Done" : "Exposure")
+        .accessibilityValue(out ? "" : ExposureDial.spoken(model.exposure))
+        .accessibilityHint(out ? "Puts the dial away" : "Brings out the dial, for a brighter or darker photo")
+    }
+}
+
+/// The dial on the camera's body, where the films were. Left alone for a few seconds, it gives them their place back.
+struct CameraDial: View {
+    @Environment(AppModel.self) private var model
+    @Binding var out: Bool
+    @State private var held = false
+
+    var body: some View {
+        @Bindable var model = model
+        ExposureDial(value: $model.exposure) { held = $0 }
+            .frame(height: 58)
+            .task(id: Use(value: model.exposure, held: held)) {
+                guard !held, !UIAccessibility.isVoiceOverRunning, !UIAccessibility.isSwitchControlRunning else { return }
+                try? await Task.sleep(for: .seconds(5))
+                if !Task.isCancelled { away() }
+            }
+            .onChange(of: model.captureBusy) { if model.captureBusy { away() } }
+    }
+
+    private struct Use: Equatable { let value: Double, held: Bool }
+    private func away() { withAnimation(Motion.isReduced ? Motion.fade : Motion.heavy) { out = false } }
+}
+
 // MARK: - What it looks like
 
 private struct WheelFace: View {
     let wheel: DialWheel
     let held: Bool
     let pitch: CGFloat
+    /// In detents: from mark to mark, from number to number, and from ridge to ridge.
+    var mark = 1, number = 3, ridge = 1.0 / 3
+    var text: (Int) -> String = { $0 == 0 ? "0" : $0 > 0 ? "+\($0 / 3)" : "\u{2212}\(-$0 / 3)" }
     @Environment(\.colorSchemeContrast) private var contrast
     private static let corner: CGFloat = 13, base = RGB(0.236, 0.221, 0.209), shade = Color(red: 0.030, green: 0.028, blue: 0.026)
 
     var body: some View {
-        let position = wheel.position, ends = wheel.ends
+        let position = wheel.seen, ends = wheel.ends
         Canvas { ctx, size in
             let slot = CGRect(x: 0, y: 8, width: size.width, height: size.height - 8)
             let mid = slot.midX, radius = slot.width / 2 - 1
@@ -129,22 +248,21 @@ private struct WheelFace: View {
             // The ridges go all the way round: soft bars with the light on their left shoulder.
             ctx.fill(Path(CGRect(x: slot.minX, y: slot.maxY - 11, width: slot.width, height: 11)), with: .color(Self.shade.opacity(0.85)))
             let round = Double(1.5 * radius / pitch)
-            let first = Int(((position - round) * 3).rounded(.up)), last = Int(((position + round) * 3).rounded(.down))
+            let first = Int(((position - round) / ridge).rounded(.up)), last = Int(((position + round) / ridge).rounded(.down))
             for i in first...max(first, last) {
-                guard let (x, facing) = seen(Double(i) / 3) else { continue }
+                guard let (x, facing) = seen(Double(i) * ridge) else { continue }
                 let ridge = CGRect(x: x - 2.4 * facing, y: slot.maxY - 13, width: 4.8 * facing, height: 20)
                 ctx.fill(Path(roundedRect: ridge, cornerRadius: 2.4 * facing), with: .color(Color(lit * Double(0.25 + 1.15 * facing))))
                 let shine = CGRect(x: ridge.minX + 0.7 * facing, y: ridge.minY + 1.5, width: 1.2 * facing, height: 20)
                 ctx.fill(Path(roundedRect: shine, cornerRadius: 0.6 * facing), with: .color(Theme.cream.opacity(0.26 * facing)))
             }
             // The scale, printed above them.
-            for i in ends {
+            for i in stride(from: ends.lowerBound, through: ends.upperBound, by: mark) {
                 guard let (x, facing) = seen(Double(i)) else { continue }
-                let whole = i % 3 == 0
-                let ink = abs(Double(i) - position) < 0.5 ? Theme.caramel : Theme.cream       // the one it's set to
+                let whole = i % number == 0
+                let ink = abs(Double(i) - position) < Double(mark) / 2 ? Theme.caramel : Theme.cream       // the one it's set to
                 if whole {
-                    let n = i / 3
-                    let text = Text(n == 0 ? "0" : n > 0 ? "+\(n)" : "\u{2212}\(-n)").font(Theme.mono(11, .bold)).foregroundStyle(ink.opacity(min(1, facing * 1.25)))
+                    let text = Text(text(i)).font(Theme.mono(11, .bold)).foregroundStyle(ink.opacity(min(1, facing * 1.25)))
                     var side = ctx
                     side.translateBy(x: x, y: slot.minY + 11); side.scaleBy(x: facing, y: 1)
                     side.draw(text, at: .zero)
@@ -173,6 +291,10 @@ final class DialWheel {
     /// The detent it's in, which is what the camera is set to.
     @ObservationIgnored private(set) var detent = 0
     @ObservationIgnored var ends = -6...6
+    /// How many detents make one of what it counts: thirds of a stop, or fifths of a degree.
+    @ObservationIgnored var per = 3
+    /// How far it can be pulled past its ends.
+    @ObservationIgnored var give = 1.6
     /// Hears the value, in stops, when it clicks into another detent.
     @ObservationIgnored var arrived: (Double) -> Void = { _ in }
     /// The last value it said, to tell its own from one set by someone else.
@@ -190,6 +312,8 @@ final class DialWheel {
     @ObservationIgnored private var link: CADisplayLink?
 
     var isTurning: Bool { run != nil }
+    /// Where it's drawn: held in every detent, quick from one to the next.
+    var seen: Double { Motion.isReduced ? position : Notch.caught(position) }
 
     /// Stops it under the finger. Returns where it is.
     func grab() -> Double {
@@ -208,7 +332,7 @@ final class DialWheel {
     func turn(to p: Double) {
         goal = nil
         let within = p.clamped(Double(ends.lowerBound), Double(ends.upperBound))
-        position = within + Double(Motion.rubber(CGFloat(p - within), limit: 1.6))
+        position = within + Double(Motion.rubber(CGFloat(p - within), limit: CGFloat(give)))
         click()
     }
 
@@ -216,7 +340,7 @@ final class DialWheel {
     func release(speed: Double) {
         let thrown = abs(speed) > 2 && !Motion.isReduced
         let to = thrown ? Self.landing(from: position, speed: speed, ends: ends) : goal ?? detent
-        start(to: Double(to), speed: thrown ? speed : 0, bounce: thrown ? 0.14 : 0, quiet: false)
+        start(to: Double(to), speed: thrown ? speed : 0, quiet: false)
         coasting = thrown
     }
 
@@ -234,23 +358,23 @@ final class DialWheel {
     /// One detent on from where it is, or is going.
     func step(_ by: Int) {
         let now = goal ?? detent, to = (now + by).clamped(ends.lowerBound, ends.upperBound)
-        if to == now { Feedback.stop(); start(to: Double(to), speed: Double(by) * 12, bounce: 0, quiet: false) } else { run(to: Double(to)) }
+        if to == now { Feedback.stop(); start(to: Double(to), speed: Double(by) * 12, quiet: false) } else { run(to: Double(to)) }
     }
 
     /// Shows that it's something that turns.
-    private func nudge() { start(to: Double(goal ?? detent), speed: 8, bounce: 0.3, quiet: false) }
+    private func nudge() { start(to: Double(goal ?? detent), speed: 16, quiet: false) }
 
-    func run(to: Double, quietly: Bool = false) { start(to: to, speed: 0, bounce: 0, quiet: quietly) }
+    func run(to: Double, quietly: Bool = false) { start(to: to, speed: 0, quiet: quietly) }
 
-    private func start(to: Double, speed: Double, bounce: Double, quiet: Bool) {
+    private func start(to: Double, speed: Double, quiet: Bool) {
         stop()
         coasting = false
         goal = Int(to.rounded())
         if quiet { sent = nil }
         if Motion.isReduced { position = to; click(quiet: quiet); return }
-        // The further it goes, the longer it takes, up to a point.
+        // The further it goes, the longer it takes, up to a point. It's heavy: it never swings back.
         let far = min(abs(to - position), 9)
-        run = Run(from: position, to: to, speed: speed, spring: Spring(duration: 0.24 + 0.03 * far, bounce: bounce), quiet: quiet)
+        run = Run(from: position, to: to, speed: speed, spring: Spring(duration: 0.22 + 0.03 * far, bounce: 0), quiet: quiet)
         let link = CADisplayLink(target: Ticker { [weak self] in self?.tick($0) }, selector: #selector(Ticker.tick))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         link.add(to: .main, forMode: .common)
@@ -276,8 +400,10 @@ final class DialWheel {
         let old = detent
         detent = new
         guard !quiet else { return }
-        Self.feel(from: old, to: new, ends: ends).play()
-        let stops = Double(new) / 3
+        // Too many of them to feel each one, on a finer wheel: only what they add up to.
+        let feel = Self.feel(from: old, to: new, ends: ends, per: per)
+        if per == 3 || feel != .click(.third) { feel.play() }
+        let stops = Double(new) / Double(per)
         sent = stops
         arrived(stops)
     }
@@ -288,11 +414,11 @@ final class DialWheel {
     }
 
     /// What's felt on the way from one detent to another: the heaviest thing passed.
-    static func feel(from: Int, to: Int, ends: ClosedRange<Int>) -> Feel {
+    static func feel(from: Int, to: Int, ends: ClosedRange<Int>, per: Int = 3) -> Feel {
         if to == ends.lowerBound || to == ends.upperBound { return .stop }
         let passed = to > from ? from + 1...to : to...from - 1
         if passed.contains(0) { return .click(.rest) }
-        return .click(passed.contains { $0 % 3 == 0 } ? .whole : .third)
+        return .click(passed.contains { $0 % per == 0 } ? .whole : .third)
     }
 
     private final class Ticker: NSObject {

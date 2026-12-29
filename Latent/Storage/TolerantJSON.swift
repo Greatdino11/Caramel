@@ -40,7 +40,11 @@ extension CustomStock {
 
 extension DevelopOptions {
     static func tolerant(from data: Data, defaults: DevelopOptions) throws -> DevelopOptions {
-        try TolerantJSON.decode(DevelopOptions.self, from: data, defaults: defaults,
+        // The shape has been saved since the first version, so one that's missing means the whole frame, not an older file: with the default
+        // it would be cropped to 3:2 the next time it's developed.
+        var defaults = defaults
+        defaults.aspect = nil
+        return try TolerantJSON.decode(DevelopOptions.self, from: data, defaults: defaults,
                                 nested: ["customStock": { TolerantJSON.filled($0, defaults: CustomStock()) }])
     }
 }

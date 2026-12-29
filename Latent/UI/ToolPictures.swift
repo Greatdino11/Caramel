@@ -30,10 +30,11 @@ struct PictureChip<Picture: View>: View {
             .padding(.horizontal, 4)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(on ? Theme.raised : Theme.panel, in: shape)
-            .overlay(shape.strokeBorder(on ? Theme.caramel : .clear, lineWidth: 1.5))
+            .overlay(shape.strokeBorder(on ? Theme.caramel : .clear, lineWidth: 2))
             .contentShape(Rectangle())
+            .animation(Motion.fade, value: on)
         }
-        .buttonStyle(.press)
+        .buttonStyle(.press(.key))
         .accessibilityAddTraits(on ? .isSelected : [])
     }
 
@@ -41,22 +42,28 @@ struct PictureChip<Picture: View>: View {
     private func drawing(_ w: CGFloat, _ h: CGFloat) -> some View { picture.frame(width: w, height: h).accessibilityHidden(true) }
 }
 
-/// The negative, and what's cut from it.
+/// The negative, and what's cut from it, as it's seen: turned if the photo is.
 struct CropPicture: View {
     let negative: CGSize
     let aspect: AspectRatio?
-    let shift: Double
+    let crop: FreeCrop
     let on: Bool
 
     var body: some View {
         Canvas { ctx, size in
-            let k = min((size.width - 1) / negative.width, (size.height - 1) / negative.height)
-            let n = CGRect(x: (size.width - negative.width * k) / 2, y: (size.height - negative.height * k) / 2, width: negative.width * k, height: negative.height * k)
-            // Drawn a hundred times larger: the real crop is rounded to whole pixels.
-            let r = FilmPipeline.cropRect(CGRect(x: 0, y: 0, width: n.width * 100, height: n.height * 100), to: aspect, shift: shift)
-            let cut = CGRect(x: n.minX + r.minX / 100, y: n.maxY - r.maxY / 100, width: r.width / 100, height: r.height / 100)
+            let g = CropGeometry(negative: negative, aspect: aspect, crop: crop), quarter = Double(g.turns * 90), odd = g.turns % 2 == 1
+            let seen = odd ? CGSize(width: negative.height, height: negative.width) : negative
+            let k = min((size.width - 1) / seen.width, (size.height - 1) / seen.height)
+            let n = CGRect(x: (size.width - seen.width * k) / 2, y: (size.height - seen.height * k) / 2, width: seen.width * k, height: seen.height * k)
+            let mid = g.centre.turned(quarter), half = CGPoint(x: g.seenSize.width / 2, y: g.seenSize.height / 2)
+            var cut = Path()
+            cut.addLines([(-1.0, -1.0), (1, -1), (1, 1), (-1, 1)].map { side in
+                let p = CGPoint(x: half.x * side.0, y: half.y * side.1).turned(-g.tilt)
+                return CGPoint(x: n.midX + (mid.x + p.x) * k, y: n.midY + (mid.y + p.y) * k)
+            })
+            cut.closeSubpath()
             ctx.stroke(Path(roundedRect: n, cornerRadius: 1.5), with: .style(.foreground.opacity(aspect == nil ? 1 : 0.4)), lineWidth: 1)
-            ctx.fill(Path(roundedRect: cut, cornerRadius: 1.5), with: .style(.foreground.opacity(on ? 1 : 0.55)))
+            ctx.fill(cut, with: .style(.foreground.opacity(on ? 1 : 0.55)))
         }
     }
 }

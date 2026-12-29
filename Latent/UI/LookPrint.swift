@@ -67,7 +67,7 @@ final class LookPrint {
             o.flashFired = recipe.flashFired; o.processZero = recipe.processZero; o.focusDepth = recipe.focusDepth
             o.iso = recipe.iso; o.sceneEV = recipe.sceneEV; o.shutter = recipe.shutter
             if recipe.aspect == nil { o.aspect = nil }                             // a panorama, or brought in from Photos
-            if recipe.aspect == o.aspect { o.cropShift = recipe.cropShift }
+            if recipe.aspect == o.aspect { o.cropShift = recipe.cropShift; o.crop = recipe.crop }
         } else {
             o.date = Calendar.current.startOfDay(for: .now); o.exposure = 0; o.dial = nil
         }

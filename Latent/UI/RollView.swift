@@ -16,11 +16,22 @@ struct RollView: View {
     @State private var undone = 0
     /// The photo flying up to the viewer. The viewer's own copy of it is covered until it's there.
     @State private var arriving: String?
+    /// It turns on the way, and fills the screen of a phone held sideways.
+    @State private var arrivingTurned = false
     /// The photo has flown home, and the viewer, fading, mustn't show it as well.
     @State private var leavingCopy = false
     @State private var showSheet = false
     @State private var offering = false
     @State private var way = Way()
+    /// The grid is kept out of sight while a photo comes up from the camera or goes back to it: it's neither where it came from nor where it's going.
+    @State private var hidesGrid: Bool
+    /// The viewer has come up, all the way.
+    @State private var covered = false
+
+    init(openLatest: Bool, exit: @escaping () -> Void = {}) {
+        self.openLatest = openLatest; self.exit = exit
+        _hidesGrid = State(initialValue: openLatest)
+    }
 
     /// How the roll leaves: falling away, or fading behind a photo that flies back to the thumbnail. Not watched: it's read as it goes.
     final class Way { var falls = false }
@@ -31,6 +42,7 @@ struct RollView: View {
             // It stays under an open photo: pulling the photo away shows the roll where it was left.
             RollGrid(viewing: selected, undone: undone, open: open, exit: leave)
                 .ignoresSafeArea(.keyboard)                     // naming a day is an alert: the roll behind it stays still
+                .opacity(hidesGrid ? 0 : 1)
                 .allowsHitTesting(selected == nil)
                 .accessibilityHidden(selected != nil)
             if let id = selected {
@@ -38,10 +50,10 @@ struct RollView: View {
                     // Read afresh, not fixed at `id`: what finishes after a swipe has to see which photo is open by then.
                     PhotoPager(selection: Binding(get: { selected ?? id }, set: { selected = $0 }), close: close, exit: leave, pulling: pulled)
                         .onDisappear { model.flushPhotos() }       // closing the viewer: one Photos update per edited photo
-                    if arriving != nil || leavingCopy { ViewerCover() }
+                    if arriving != nil || leavingCopy { ViewerCover(all: arriving != nil && arrivingTurned) }
                 }
                 .compositingGroup()
-                .simultaneousGesture(DragGesture(minimumDistance: 0).onChanged { _ in if arriving != nil { arrive() } }, including: arriving == nil ? .subviews : .all)
+                .simultaneousGesture(DragGesture(minimumDistance: 0).onChanged { _ in if arriving != nil { arrive(caught: true) } }, including: arriving == nil ? .subviews : .all)
                 .transition(OutOfTheWay())
                 .zIndex(1)
             }
@@ -62,10 +74,10 @@ struct RollView: View {
                 .padding(.top, Space.s).padding(.horizontal, Space.l)
             }
         }
-        .animation(Motion.snap, value: model.notice)
-        .animation(Motion.snap, value: model.justDeleted)
-        .animation(Motion.snap, value: model.justChanged)
-        .animation(Motion.snap, value: offering)
+        .animation(Motion.quiet, value: model.notice)
+        .animation(Motion.quiet, value: model.justDeleted)
+        .animation(Motion.quiet, value: model.justChanged)
+        .animation(Motion.quiet, value: offering)
         .task(id: model.sheets.ready) {
             // Long enough to take up; on the grid it stays until it's been looked at.
             offering = model.sheets.ready != nil
@@ -77,6 +89,7 @@ struct RollView: View {
         }
         .onChange(of: selected, initial: true) { _, now in
             model.frameOpen = now
+            if now != nil { model.stage.pages?.viewing.leaving = false }
             if let now { model.sawInRoll(now) }
             if arriving != nil, now != arriving { arrive() }
         }
@@ -101,12 +114,21 @@ struct RollView: View {
             didOpen = true
             guard openLatest else { return }
             let newest = model.isDeveloping ? Self.developingID : model.roll.items.first?.id
-            if let newest { rise(newest, from: model.stage.thumb, corner: Radius.m) }
+            if newest == nil { hidesGrid = false }
+            if let newest { rise(newest, from: model.stage.thumb, corner: Radius.m, turn: PhotoPagesView.held(model)) }
         }
         .onChange(of: model.photoToOpen, initial: true) { _, id in
             guard let id else { return }
             model.photoToOpen = nil
             if model.roll.item(id: id) != nil { didOpen = true; selected = id }
+        }
+        .task {
+            // There, behind the photo, for when it's pulled away. Not by the clock alone: on a busy phone the photo takes longer to cover it.
+            for _ in 0..<60 {
+                try? await Task.sleep(for: .milliseconds(100))
+                if Task.isCancelled || !hidesGrid || covered && arriving == nil { break }
+            }
+            hidesGrid = false
         }
         .transition(Leaving(way: way))
     }
@@ -117,24 +139,25 @@ struct RollView: View {
         rise(id, from: model.stage.grid?.place(of: id), corner: 0)
     }
 
-    /// Opens a photo: it flies up from where it is to where the viewer shows it.
-    private func rise(_ id: String, from place: CGRect?, corner: CGFloat) {
+    /// Opens a photo: it flies up from where it is to where the viewer shows it. `turn`: how it lies where it is.
+    private func rise(_ id: String, from place: CGRect?, corner: CGFloat, turn: CGFloat = 0) {
         let stage = model.stage
         guard !still, let place, place.width > 0, let item = model.roll.item(id: id), let image = atHand(item) else {
-            withAnimation(Motion.fade) { selected = id }
+            withAnimation(Motion.fade) { selected = id } completion: { covered = true }
             return
         }
         stage.clear(for: id)
-        stage.lift(PhotoFlight(id: id, image: image, frame: place, corner: corner))
-        arriving = id; leavingCopy = false
-        withAnimation(Motion.fade) { selected = id }
+        stage.lift(PhotoFlight(id: id, image: image, frame: place, corner: corner, turn: turn))
+        let held = PhotoPagesView.held(model), wide = held != 0 && PhotoStage.isWide(image.size)
+        arriving = id; arrivingTurned = wide; leavingCopy = false
+        withAnimation(Motion.fade) { selected = id } completion: { covered = true }
         Task {
             // The viewer has to be laid out before it's known where that is.
             for _ in 0..<4 where stage.viewer.width == 0 { try? await Task.sleep(for: .milliseconds(8)) }
             await Task.yield()
             guard arriving == id else { return }
             let sharp = Task { await model.roll.thumbnail(for: item, maxPixel: 2400) }
-            stage.send(id, to: PhotoStage.fit(image.size, in: stage.viewer), by: .up, stay: true) {
+            stage.send(id, to: wide ? PhotoStage.turned(image.size) : PhotoStage.fit(image.size, in: stage.viewer), turn: wide ? held : 0, by: .up, stay: true) {
                 Task {
                     // The viewer's own copy is there by now, or nearly.
                     _ = await sharp.value
@@ -147,14 +170,15 @@ struct RollView: View {
     }
 
     /// The viewer takes over from the photo in the air: it has landed, or a finger wants it.
-    private func arrive() {
+    private func arrive(caught: Bool = false) {
         guard let id = arriving else { return }
         arriving = nil
-        model.stage.land(id)
+        if caught { model.stage.hurry(id) } else { model.stage.land(id) }
     }
 
     /// The photo is being pulled off its page: its place on the roll shows behind it, empty for as long as the photo is open.
     private func pulled(_ off: Bool) {
+        if off { hidesGrid = false }
         if off, let id = selected { model.stage.grid?.bring(id) }
     }
 
@@ -164,6 +188,9 @@ struct RollView: View {
         let stage = model.stage
         let image = thrown?.image ?? model.roll.item(id: id).flatMap(atHand), held = (thrown?.lifted ?? 0) > 0
         arriving = nil
+        hidesGrid = false
+        // The photo is what goes home: its controls are gone before the roll can be seen through them.
+        if let viewing = stage.pages?.viewing { withAnimation(Motion.swapOut) { viewing.leaving = true } }
         // With Reduce Motion it fades, unless a finger was already carrying it.
         guard !still || held, let image, let place = stage.grid?.bring(id) else {
             if let thrown { stage.lift(thrown) }
@@ -185,9 +212,12 @@ struct RollView: View {
         let stage = model.stage
         if !still, let id = selected, id == model.roll.items.first?.id, stage.thumb.width > 0, let item = model.roll.item(id: id), let image = atHand(item) {
             stage.lift(PhotoFlight(id: id, image: image, frame: PhotoStage.fit(image.size, in: stage.viewer)))
-            stage.send(id, to: stage.thumb, corner: Radius.m, by: .back)
+            let there = stage.send(id, to: stage.thumb, corner: Radius.m, turn: PhotoPagesView.held(model), by: .back)
+            Feedback.land(in: there); stage.catches(in: there)
             arriving = nil
             way.falls = false
+            hidesGrid = true; covered = false
+            withAnimation(Motion.swapOut) { stage.pages?.viewing.leaving = true }
             withAnimation(Motion.fade) { exit() }
         } else {
             way.falls = !still
@@ -211,10 +241,12 @@ struct OutOfTheWay: Transition {
 /// Hides the viewer's copy of a photo while the photo itself is in the air. The colour of the viewer's page (`PhotoPager`), so that nobody sees it.
 private struct ViewerCover: View {
     @Environment(AppModel.self) private var model
+    /// The photo is to fill the screen.
+    let all: Bool
     var body: some View {
         GeometryReader { g in
             let room = model.stage.viewer, me = g.frame(in: .global)
-            if room.width > 0 { Theme.surround.frame(width: room.width, height: room.height).position(x: room.midX - me.minX, y: room.midY - me.minY) }
+            if all { Color.black } else if room.width > 0 { Theme.surround.frame(width: room.width, height: room.height).position(x: room.midX - me.minX, y: room.midY - me.minY) }
             else { Theme.surround }
         }
         .ignoresSafeArea()
@@ -250,7 +282,7 @@ struct RollBottomBar<Leading: View, Trailing: View>: View {
             Button(action: center) {
                 BackToCameraFace(done: done).accessibilityRemoveTraits(.isSelected)          // the system calls a tick that
             }
-            .buttonStyle(.press)
+            .buttonStyle(.press(.key))
             .accessibilityLabel(done ? "Done" : "Back to camera")
             HStack(spacing: 0) { trailing }.frame(maxWidth: .infinity, alignment: .trailing)
         }
@@ -258,6 +290,13 @@ struct RollBottomBar<Leading: View, Trailing: View>: View {
         .padding(.horizontal, 22)
         .padding(.top, 6)
         .padding(.bottom, 10)
+    }
+}
+
+struct ShownLarge: ViewModifier {
+    let title: String?, symbol: String
+    func body(content: Content) -> some View {
+        if let title { content.accessibilityShowsLargeContentViewer { Label(title, systemImage: symbol) } } else { content }
     }
 }
 
@@ -282,10 +321,12 @@ struct RoundIcon: View {
                 }
             }
             .accessibilityRemoveTraits(.isSelected)         // what the system calls anything with a tick in it
-            if let title { Text(title).font(Theme.small).foregroundStyle(glass != nil ? Theme.label : tint == Theme.label ? Theme.soft : tint).lineLimit(1).fixedSize() }
+            if let title { Text(title).contentTransition(.opacity).font(Theme.small).foregroundStyle(glass != nil ? Theme.label : tint == Theme.label ? Theme.soft : tint).lineLimit(1).fixedSize() }
         }
         .deckType()
         .contentShape(Rectangle())
+        // Side by side there's no room for larger names: held, it's shown large in the middle of the screen, as in the iPhone's own bars.
+        .modifier(ShownLarge(title: title, symbol: systemName))
     }
 
     private var symbol: some View {

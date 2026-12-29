@@ -24,7 +24,7 @@ struct HelpView: View {
                         card("The negative is kept", "Every photo has one: the whole scene, before any film.") {
                             NegativeStrip(pictures: pictures).frame(height: 132)
                         }
-                        card("Develop it again", "Tap Edit on a photo, any time: another film, lighter, a new crop.") {
+                        card("Develop it again", "Tap a film under a photo to see it on that one. Edit makes it lighter, crops it or levels it.") {
                             PrintFan(pictures: pictures).frame(height: 132)
                         }
                     }
@@ -38,7 +38,7 @@ struct HelpView: View {
                     }
                     .padding(Space.l).background(Theme.panel, in: RoundedRectangle(cornerRadius: Radius.l, style: .continuous))
                 }
-                .buttonStyle(.press(0.98))
+                .buttonStyle(.press)
                 Text("Where the iPhone can, Caramel shoots RAW and leaves out the phone's own processing.")
                     .font(Theme.note).foregroundStyle(Theme.dim).frame(maxWidth: .infinity).multilineTextAlignment(.center)
             }
@@ -77,7 +77,7 @@ struct HelpView: View {
                             GestureDrawing(gesture: g, playing: showing == g).frame(height: 124).background(Theme.raised.opacity(0.5))
                         }
                     }
-                    .buttonStyle(.press(0.97))
+                    .buttonStyle(.press)
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("\(g.title): \(g.how)")
                     .onAppear { visible.insert(g) }.onDisappear { visible.remove(g) }
@@ -222,7 +222,7 @@ private struct BeforeAfter: View {
         .accessibilityElement()
         .accessibilityLabel("Your photo, plain on the left and on \(pictures.name) on the right")
         .accessibilityValue("\(Int(part * 100)) per cent plain")
-        .accessibilityAdjustableAction { d in withAnimation(Motion.snap) { part = min(0.97, max(0.03, part + (d == .increment ? 0.2 : -0.2))) } }
+        .accessibilityAdjustableAction { d in withAnimation(Motion.quiet) { part = min(0.97, max(0.03, part + (d == .increment ? 0.2 : -0.2))) } }
     }
 
     private func play() {

@@ -61,7 +61,7 @@ struct SettingsView: View {
             .task(id: page) { await refresh() }
         }
         .tint(Theme.caramel)
-        .presentationBackground(Theme.body)
+        .asSheet()
         // Outside the stack: opening a page isn't leaving Settings.
         .onDisappear { model.backup.leave() }
         .interactiveDismissDisabled(model.backup.stage != .idle)
@@ -126,7 +126,7 @@ struct SettingsView: View {
                 Task {
                     sendingOwed = true
                     let problem = await model.sendOwedToPhotos(), left = await model.owedSize()
-                    withAnimation(Motion.move) { (owedProblem, owedBytes, sendingOwed) = (problem, left, false) }
+                    withAnimation(Motion.quiet) { (owedProblem, owedBytes, sendingOwed) = (problem, left, false) }
                     if problem == nil { Feedback.success() } else { Feedback.refused() }
                 }
             }
@@ -136,7 +136,7 @@ struct SettingsView: View {
                 Task {
                     await model.developKeptShots(again: true)
                     let left = await model.waitingShots(), now = await model.roll.measured()
-                    withAnimation(Motion.move) { (undeveloped, usage) = (left, now) }
+                    withAnimation(Motion.quiet) { (undeveloped, usage) = (left, now) }
                 }
             }
         case .expiring:
@@ -148,7 +148,7 @@ struct SettingsView: View {
         SmallButton("Leave out") { confirmForget = true }.disabled(sendingOwed)
             .confirmationDialog("Leave \(model.owedToPhotos == 1 ? "it" : "them") out of Photos?", isPresented: $confirmForget, titleVisibility: .visible) {
                 Button("Leave out", role: .destructive) {
-                    Task { await model.forgetOwed(); let left = await model.owedSize(); withAnimation(Motion.move) { owedBytes = left } }
+                    Task { await model.forgetOwed(); let left = await model.owedSize(); withAnimation(Motion.quiet) { owedBytes = left } }
                 }
             } message: { Text("\(model.owedToPhotos == 1 ? "It stays" : "They stay") on Caramel's roll, and can still be saved from there. Originals kept to go underneath are deleted.") }
     }
@@ -174,7 +174,7 @@ struct SettingsView: View {
                     .onChange(of: prefs.remindExpiry) { _, on in
                         Task {
                             let set = await AppExpiry.setReminder(on, ask: true)
-                            withAnimation(Motion.snap) {
+                            withAnimation(Motion.quiet) {
                                 if on { notificationsOff = !set }
                                 if !set { prefs.remindExpiry = false }
                             }

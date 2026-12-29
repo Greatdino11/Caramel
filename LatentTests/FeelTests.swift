@@ -6,6 +6,13 @@ import XCTest
 final class FeelTests: XCTestCase {
     // MARK: patterns
 
+    /// It comes by itself, all day long.
+    func testTheLevelIsTheLightestKnock() {
+        let level = Feel.level.knocks[0].strength
+        for feel in [Feel.shutter, .rest, .whole, .selection, .lift, .land, .caught] { XCTAssertLessThan(level, feel.knocks[0].strength) }
+        XCTAssertNil(SoundWorkshop.sound(of: .level))
+    }
+
     func testEveryFeelIsAPatternThePhoneCanPlay() throws {
         for feel in Feel.allCases {
             XCTAssertFalse(feel.knocks.isEmpty, "\(feel)")

@@ -43,6 +43,8 @@ final class CameraController: NSObject {
     private(set) var depthSupported = false
     /// Focus and exposure are locked (long-press in the viewfinder); a tap unlocks.
     private(set) var aeafLocked = false
+    /// Counts the times what the camera is pointed at became something else since a tap. After a lock or a split it isn't watched.
+    private(set) var subjectChanges = 0
 
     /// What the light meter shows: the camera's current shutter and ISO, and how far the exposure is from what it
     /// meters as right (in stops; + is too bright).
@@ -573,6 +575,13 @@ final class CameraController: NSObject {
             nc.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil) { [weak self] _ in
                 // Media services resets and most runtime errors recover with a restart; try once, a little later.
                 self?.queue.asyncAfter(deadline: .now() + 0.5) { self?.restartIfWanted() }
+            },
+            nc.addObserver(forName: AVCaptureDevice.subjectAreaDidChangeNotification, object: nil, queue: nil) { [weak self] note in
+                let id = (note.object as? AVCaptureDevice)?.uniqueID
+                self?.queue.async {
+                    guard let self, let d = self.device, d.uniqueID == id, d.isSubjectAreaChangeMonitoringEnabled else { return }
+                    Task { @MainActor in self.subjectChanges += 1 }
+                }
             },
         ]
     }

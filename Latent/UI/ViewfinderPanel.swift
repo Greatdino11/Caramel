@@ -23,9 +23,9 @@ struct ViewfinderPanel: View {
     private var switches: some View {
         @Bindable var prefs = model.prefs
         return VStack(spacing: Space.xs) {
-            Toggle("Grid", isOn: $prefs.showGrid.animation(Motion.snap)).frame(minHeight: 48)
-            Toggle("Level", isOn: $prefs.showLevel.animation(Motion.snap)).frame(minHeight: 48)
-            Toggle("Light meter", isOn: $prefs.showMeter.animation(Motion.snap)).frame(minHeight: 48)
+            Toggle("Grid", isOn: $prefs.showGrid.animation(Motion.quiet)).frame(minHeight: 48)
+            Toggle("Level", isOn: $prefs.showLevel.animation(Motion.quiet)).frame(minHeight: 48)
+            Toggle("Light meter", isOn: $prefs.showMeter.animation(Motion.quiet)).frame(minHeight: 48)
         }
         .font(Theme.text).foregroundStyle(Theme.label)
     }
@@ -84,7 +84,7 @@ private struct SmallViewfinder: View {
     private func swing(_ value: Binding<Double>, from: Double) {
         guard !Motion.isReduced else { return }
         value.wrappedValue = from
-        withAnimation(.spring(duration: 0.7, bounce: 0.5)) { value.wrappedValue = 0 }
+        withAnimation(.spring(duration: 0.6, bounce: 0.35)) { value.wrappedValue = 0 }
     }
 
     /// Shapes whose frame can move, so a new aspect slides into place.

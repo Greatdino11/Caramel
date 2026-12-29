@@ -90,16 +90,30 @@ enum QuickRoom {
         if let small, small.negative == negative { return try await small.scene.value }
         let scene = Task { try await room.sampleScene(negative: negative, format: format, maxPixel: size) }
         small = (negative, scene)
+        if close?.negative != negative { close = nil }
         do { return try await scene.value } catch {
             if small?.negative == negative { small = nil }
             throw error
         }
     }
 
-    static func letGo() { small = nil }
+    /// Cut close, a photo needs more of its negative to be sharp.
+    private static func scene(_ p: QuickPrint) async throws -> CIImage {
+        guard let zoom = p.options.crop?.zoom, zoom > 1.25 else { return try await scene(p.negative, format: p.options.negativeFormat) }
+        if let close, close.negative == p.negative { return try await close.scene.value }
+        let scene = Task { try await room.sampleScene(negative: p.negative, format: p.options.negativeFormat, maxPixel: size * 2) }
+        close = (p.negative, scene)
+        do { return try await scene.value } catch {
+            if close?.negative == p.negative { close = nil }
+            throw error
+        }
+    }
+    private static var close: (negative: URL, scene: Task<CIImage, Error>)?
+
+    static func letGo() { small = nil; close = nil }
 
     static func print(_ p: QuickPrint) async throws -> UIImage {
-        let scene = try await scene(p.negative, format: p.options.negativeFormat)
+        let scene = try await scene(p)
         let depth = p.options.portraitLens == nil ? nil : p.depth.flatMap { CIImage(contentsOf: $0, options: [.colorSpace: NSNull()]) }
         return UIImage(cgImage: try await room.quickPrint(scene, depth: depth, stock: p.stock, options: p.options))
     }

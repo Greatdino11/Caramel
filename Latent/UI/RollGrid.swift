@@ -59,8 +59,8 @@ struct RollGrid: View {
             }
         }
         .onGeometryChange(for: EdgeInsets.self) { $0.safeAreaInsets } action: { unsafe = $0 }
-        .animation(Motion.snap, value: choice.on)
-        .animation(Motion.snap, value: isEmpty)
+        .animation(Motion.quiet, value: choice.on)
+        .animation(Motion.quiet, value: isEmpty)
         .accessibilityAction(.escape) { if choice.on { stopChoosing() } else { exit() } }
         .onChange(of: model.roll.items, initial: true) { arrange() }
         .onChange(of: model.developingCount) { arrange() }
@@ -135,7 +135,7 @@ struct RollGrid: View {
             if choice.on {
                 Text(choice.ids.isEmpty ? "Choose photos" : "\(choice.ids.count) chosen").font(Theme.title).foregroundStyle(Theme.label)
                     .contentTransition(.numericText(value: Double(choice.ids.count)))
-                    .animation(Motion.snap, value: choice.ids.count)
+                    .animation(Motion.quiet, value: choice.ids.count)
                     .accessibilityAddTraits(.updatesFrequently)
                 Spacer()
                 let all = choice.ids.count == model.roll.items.count
@@ -162,8 +162,8 @@ struct RollGrid: View {
             }
         }
         .buttonStyle(.press)
-        .lineLimit(1)
-        .deckType()
+        .lineLimit(1).minimumScaleFactor(0.7)
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)         // as tall as the bar
         .padding(.leading, Space.edge).padding(.trailing, Space.s)
         .frame(height: Self.topHeight)
         // A tap beside the buttons isn't meant for a photo passing behind them.
@@ -233,14 +233,14 @@ struct RollGrid: View {
         .padding(.horizontal, Space.m)
         .padding(.vertical, hasMessage ? Space.m : 0)
         .frame(maxWidth: .infinity)
-        .animation(Motion.snap, value: refusal)
-        .animation(Motion.snap, value: work == nil)
-        .animation(Motion.snap, value: model.importing == nil)
-        .animation(Motion.snap, value: model.sheets.progress == nil)
-        .animation(Motion.snap, value: model.sheets.ready)
-        .animation(Motion.snap, value: model.notice)
-        .animation(Motion.snap, value: model.justDeleted)
-        .animation(Motion.snap, value: model.justChanged)
+        .animation(Motion.quiet, value: refusal)
+        .animation(Motion.quiet, value: work == nil)
+        .animation(Motion.quiet, value: model.importing == nil)
+        .animation(Motion.quiet, value: model.sheets.progress == nil)
+        .animation(Motion.quiet, value: model.sheets.ready)
+        .animation(Motion.quiet, value: model.notice)
+        .animation(Motion.quiet, value: model.justDeleted)
+        .animation(Motion.quiet, value: model.justChanged)
     }
     private var hasMessage: Bool {
         viewing == nil && (refusal != nil || work != nil || model.importing != nil || model.sheets.progress != nil || model.sheets.ready != nil
@@ -274,7 +274,7 @@ struct RollGrid: View {
                     .accessibilityLabel("Choose photos")
             }
         }
-        .buttonStyle(.press)
+        .buttonStyle(.press(.key))
     }
 
     /// What you can do with the chosen photos: what's wanted most in view, the rest one tap further.
@@ -485,7 +485,7 @@ struct ProgressPill: View {
                     .overlay(alignment: .leading) {
                         GeometryReader { g in Capsule().fill(Theme.caramel).frame(width: max(4, g.size.width * min(1, max(0, part)))) }
                     }
-                    .animation(Motion.snap, value: part)
+                    .animation(Motion.quiet, value: part)
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(text)
@@ -496,7 +496,7 @@ struct ProgressPill: View {
         .padding(.leading, 18).padding(.trailing, Space.xs).padding(.vertical, Space.xs)
         .frame(maxWidth: 420)
         .floating(in: RoundedRectangle(cornerRadius: 26, style: .continuous))
-        .transition(.move(edge: .bottom).combined(with: .opacity))
+        .transition(Motion.isReduced ? .opacity : .move(edge: .bottom).combined(with: .opacity))
     }
 }
 
@@ -511,7 +511,7 @@ struct RollToasts: View {
         Group {
             if let notice = model.notice { Toast(text: notice) }
             if let deleted = model.justDeleted {
-                Toast(text: "Deleted \(RollWords.photos(deleted.bases.count))", button: "Undo", hint: "Undo delete") {
+                Toast(text: RollWords.deleted(deleted.bases.count), button: "Undo", hint: "Undo delete") {
                     Feedback.selection()
                     model.undoDelete()
                     undone(deleted.bases)
@@ -578,11 +578,11 @@ struct RollDay: Identifiable {
     static func group(_ items: [RollItem], developing: Int = 0, now: Date = Date()) -> [RollDay] {
         let calendar = Calendar.current
         let keyFormat = DateFormatter(); keyFormat.dateFormat = "yyyy-MM-dd"
-        let titleFormat = DateFormatter(); titleFormat.dateFormat = "EEE d MMM"
+        // As under an open photo: in the order the iPhone is set to.
+        let titleFormat = Date.FormatStyle.dateTime.weekday(.abbreviated).day().month(.abbreviated)
         let thisYear = calendar.component(.year, from: now)
         func title(_ date: Date) -> String {
-            let year = calendar.component(.year, from: date)
-            return titleFormat.string(from: date) + (year == thisYear ? "" : " \(year)")
+            date.formatted(calendar.component(.year, from: date) == thisYear ? titleFormat : titleFormat.year())
         }
         var order: [String] = [], groups: [String: [RollItem]] = [:]
         var day: DateInterval?, key = ""                // most photos are of the same day as the one before

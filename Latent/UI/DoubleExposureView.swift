@@ -36,7 +36,7 @@ struct DoubleExposureView: View {
                     card(base, role: "Under", note: "Its film and shape")
                     Button {
                         Feedback.selection()
-                        withAnimation(Motion.move) { (base, top) = (top, base) }
+                        withAnimation(Motion.glide) { (base, top) = (top, base) }
                         balance = 1 - balance
                     } label: {
                         Image(systemName: "arrow.left.arrow.right").font(.system(size: 17, weight: .bold)).foregroundStyle(Theme.caramel)
@@ -52,10 +52,9 @@ struct DoubleExposureView: View {
             }
             .padding(.horizontal, Space.edge).padding(.top, Space.l).padding(.bottom, Space.m)
         }
-        .background(Theme.body.ignoresSafeArea())
+        .background(Theme.sheet.ignoresSafeArea())
         .presentationDragIndicator(.visible)
-        .presentationBackground(Theme.body)
-        .presentationCornerRadius(Radius.sheet)
+        .asSheet()
         .interactiveDismissDisabled(exposing)
         .task(id: "\(base.id)|\(top.id)|\(balance)") { await render() }
         .task { for item in [base, top] { thumbs[item.id] = await model.roll.thumbnail(for: item, maxPixel: PrintPictures.grid) } }
@@ -64,25 +63,24 @@ struct DoubleExposureView: View {
     /// The real thing as soon as it's ready; until then, the two prints laid over each other.
     private var picture: some View {
         ZStack {
-            Theme.surround
             if let preview {
-                Image(uiImage: preview).resizable().scaledToFit()
+                Image(uiImage: preview).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: Radius.print))
                     .id(ObjectIdentifier(preview)).transition(.opacity)
             } else if let a = thumbs[base.id], let b = thumbs[top.id] {
                 Image(uiImage: a).resizable().scaledToFit().brightness(-balance * 0.4)
                     .overlay { Image(uiImage: b).resizable().scaledToFill().brightness(-(1 - balance) * 0.4).blendMode(.screen) }
-                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: Radius.print))
                     .transition(.opacity)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .animation(Motion.fade, value: preview)
         .overlay(alignment: .bottom) {
             // A line of light goes along the bottom while the real print is on its way.
             if rendering { Working().transition(.opacity) }
         }
         .animation(Motion.fade, value: rendering)
-        .clipShape(RoundedRectangle(cornerRadius: Radius.m, style: .continuous))
-        .padding(.horizontal, Space.m)
+        .padding(.horizontal, Space.edge)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("The two photos together")
         .accessibilityAddTraits(.isImage)

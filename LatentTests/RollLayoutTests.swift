@@ -135,14 +135,16 @@ final class PhotoGridTests: XCTestCase {
         strip.update(items: items, tray: false, open: items[10].id)
         strip.layoutIfNeeded()
         let scroller = try XCTUnwrap(strip.subviews.first as? UIScrollView)
+        // The frame stays in the middle; the photos run through it.
+        let gate = try XCTUnwrap(strip.subviews.first { $0.layer.borderWidth > 0 })
         func check(_ open: Int, _ when: String) throws {
             XCTAssertEqual(strip.current, open, when)
-            let framed = scroller.subviews.filter { $0.layer.borderWidth > 0 }
-            XCTAssertEqual(framed.count, 1, when)
-            let one = try XCTUnwrap(framed.first), others = scroller.subviews.filter { $0 is UIImageView && $0 !== one }
-            XCTAssertGreaterThan(others.count, 8, when)
-            XCTAssertTrue(others.allSatisfy { $0.frame.height < one.frame.height }, when)
-            XCTAssertTrue(others.allSatisfy { !$0.frame.intersects(one.frame) }, when)
+            XCTAssertEqual(gate.frame.midX, strip.bounds.midX, accuracy: 0.5, when)
+            let photos = scroller.subviews.filter { $0 is UIImageView }.map { ($0, scroller.convert($0.frame, to: strip)) }
+            XCTAssertGreaterThan(photos.count, 9, when)
+            let one = try XCTUnwrap(photos.min { abs($0.1.midX - gate.frame.midX) < abs($1.1.midX - gate.frame.midX) })
+            XCTAssertTrue(photos.allSatisfy { $0.0 === one.0 || $0.1.height < one.1.height + 0.01 }, when)
+            XCTAssertTrue(one.1.intersects(gate.frame.insetBy(dx: gate.frame.width * 0.3, dy: 0)), "nothing in the frame, " + when)
         }
         try check(10, "at rest")
         strip.scrollViewWillBeginDragging(scroller)

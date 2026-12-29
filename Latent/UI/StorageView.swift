@@ -32,7 +32,7 @@ struct StorageView: View {
 
     private func measure() async {
         let now = await model.roll.measured(), room = await Task.detached { RollArchive.freeRoom() }.value
-        withAnimation(Motion.move) { (usage, free) = (now, room == .max ? nil : room) }
+        withAnimation(Motion.quiet) { (usage, free) = (now, room == .max ? nil : room) }
     }
 
     // MARK: what takes the room
@@ -82,16 +82,16 @@ struct StorageView: View {
                        note: model.roll.items.isEmpty ? "The roll is empty." : lastBackup == 0 ? "The roll is only on this iPhone. If the app is deleted, so is the roll."
                            : new == 0 ? "Every photo is in it." : "\(counted(new, "photo")) taken since.")
                 .accessibilityElement(children: .combine)
-            Button { Feedback.selection(); withAnimation(Motion.snap) { backup.pack() } } label: {
+            Button { Feedback.selection(); withAnimation(Motion.quiet) { backup.pack() } } label: {
                 SettingRow(symbol: "shippingbox", name: "Back up the roll", note: "Photos and their negatives, in one file. Without deleted photos.", tint: Theme.caramel)
                     .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }
-            .buttonStyle(.press(0.98)).disabled(model.roll.items.isEmpty)
+            .buttonStyle(.press).disabled(model.roll.items.isEmpty)
             Button { importing = true } label: {
                 SettingRow(symbol: "tray.and.arrow.down", name: "Bring a roll in", note: "From a backup. Adds what's missing, and finds your photos in Photos.", tint: Theme.caramel)
                     .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }
-            .buttonStyle(.press(0.98))
+            .buttonStyle(.press)
             if let message = backup.message { said(message) }
         case .packing, .importing:
             VStack(alignment: .leading, spacing: Space.m) {
@@ -106,7 +106,7 @@ struct StorageView: View {
                 SmallButton("Stop") { backup.cancel() }
             }
             .padding(.vertical, Space.s)
-            .animation(Motion.snap, value: backup.fraction)
+            .animation(Motion.quiet, value: backup.fraction)
         case .ready(let url):
             VStack(alignment: .leading, spacing: Space.m) {
                 Label("The roll is packed", systemImage: "checkmark.circle.fill").font(Theme.heading).foregroundStyle(Theme.label)
@@ -130,11 +130,11 @@ struct StorageView: View {
                 HandOver(file: url) { went in sharing = false; if went { kept = url; done() } }
                     .presentationDetents([.medium, .large]).ignoresSafeArea()
             }
-        SmallButton("Remove the file", .delete) { withAnimation(Motion.snap) { model.backup.discard() } }
+        SmallButton("Remove the file", .delete) { withAnimation(Motion.quiet) { model.backup.discard() } }
     }
 
     private func done() {
-        withAnimation(Motion.snap) { lastBackup = Date().timeIntervalSince1970 }
+        withAnimation(Motion.quiet) { lastBackup = Date().timeIntervalSince1970 }
         Feedback.success()
     }
 
@@ -162,7 +162,7 @@ struct StorageView: View {
             SettingRow(symbol: symbol, name: name, note: lost, value: size == 0 ? "None" : "Frees \(sizeText(size))", tint: size == 0 ? Theme.label : Theme.warning)
                 .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
         }
-        .buttonStyle(.press(0.98))
+        .buttonStyle(.press)
         .disabled(size == 0 || model.backup.isBusy)
         .accessibilityHint("Asks first")
         .confirmationDialog(question.title, isPresented: Binding(get: { clearing == what }, set: { if !$0 { clearing = nil } }), titleVisibility: .visible) {

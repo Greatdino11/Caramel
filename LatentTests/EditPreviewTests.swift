@@ -172,7 +172,7 @@ final class EditPreviewTests: XCTestCase {
         let area = CGSize(width: 430, height: 560)
         for border in FrameStyle.allCases { for aspect in [AspectRatio.r3x2, .pano, .r1x1, nil] {
             var e = app.latestEdit(for: item); e.border = border; e.aspect = aspect
-            let plan = CropPlan(in: area, negative: size, aspect: aspect, shift: 0, border: border)
+            let plan = CropPlan(in: area, negative: size, aspect: aspect, crop: FreeCrop(), border: border)
             let print = try await QuickRoom.print(QuickPrint(e, of: item, recipe: recipe, stock: .honey))
             XCTAssertEqual(plan.print.width / plan.print.height, print.size.width / print.size.height, accuracy: 0.02, "\(border) \(aspect?.label ?? "full")")
             XCTAssertTrue(plan.print.insetBy(dx: -0.01, dy: -0.01).contains(plan.window))
@@ -180,31 +180,50 @@ final class EditPreviewTests: XCTestCase {
         } }
     }
 
-    func testSlidingTheCrop() {
+    func testMovingTheCrop() {
         let area = CGSize(width: 430, height: 560), tall = CGSize(width: 3024, height: 4032), wide = CGSize(width: 4032, height: 3024)
-        XCTAssertNil(CropPlan(in: area, negative: tall, aspect: nil, shift: 0, border: .none).axis)
-        XCTAssertNil(CropPlan(in: area, negative: tall, aspect: .r4x3, shift: 0, border: .none).axis)
-        for (negative, axis) in [(tall, FilmPipeline.SlideAxis.horizontal), (wide, .vertical)] {
-            let plan = CropPlan(in: area, negative: negative, aspect: .r3x2, shift: 0, border: .none)
-            XCTAssertEqual(plan.axis, axis)
-            for shift in [-1, -0.4, 0, 0.7, 1.0] {
-                // Where a finger puts the photo is where that crop then lies.
-                let there = CropPlan(in: area, negative: negative, aspect: .r3x2, shift: shift, border: .none), slid = plan.slid(to: plan.offset(shift))
-                XCTAssertEqual(slid.photo.minX, there.photo.minX, accuracy: 0.2); XCTAssertEqual(slid.photo.minY, there.photo.minY, accuracy: 0.2)
-                XCTAssertEqual(plan.shift(plan.offset(shift)), shift, accuracy: 1e-9)
-            }
-            XCTAssertEqual(plan.follow(plan.room / 2), plan.room / 2, "with the finger")
-            XCTAssertEqual(plan.follow(3), 0, "it catches in the middle")
-            let past = plan.follow(plan.room + 100)
-            XCTAssertGreaterThan(past, plan.room); XCTAssertLessThan(past, plan.room + 60)
-            XCTAssertEqual(plan.land(past, velocity: 0), plan.room, "and comes back from past the end")
-            XCTAssertEqual(plan.land(plan.room / 2, velocity: 3000), plan.room, "thrown, it goes on")
-            XCTAssertEqual(plan.land(-plan.room / 2, velocity: 0), -plan.room / 2)
-        }
-        // Photo slid to the right: the frame shows more of its left. Slid down: more of its top (+1, as `cropShift` says).
-        XCTAssertEqual(CropPlan(in: area, negative: tall, aspect: .r3x2, shift: 0, border: .none).shift(1000), -1)
-        XCTAssertEqual(CropPlan(in: area, negative: wide, aspect: .r3x2, shift: 0, border: .none).shift(1000), 1)
-        XCTAssertEqual(CropOverlay.place(1, .vertical), "At the top"); XCTAssertEqual(CropOverlay.place(-0.3, .horizontal), "30% towards the left")
+        func plan(_ n: CGSize, _ a: AspectRatio?, _ c: FreeCrop = FreeCrop()) -> CropPlan { CropPlan(in: area, negative: n, aspect: a, crop: c, border: .none) }
+        for a in [nil, AspectRatio.r4x3] { XCTAssertFalse(plan(tall, a).free.across || plan(tall, a).free.down) }
+        XCTAssertTrue(plan(tall, .r3x2).free == (true, false)); XCTAssertTrue(plan(wide, .r3x2).free == (false, true))
+        XCTAssertTrue(plan(wide, .r3x2, FreeCrop(turns: 1)).free == (true, false), "turned, it moves the other way")
+        XCTAssertTrue(plan(tall, nil, FreeCrop(zoom: 2)).free == (true, true))
+        // Wherever it's let go, the photo is where that crop then lies, turned or not.
+        for turns in 0...3 { for tilt in [0.0, 12, -30] { for zoom in [1.0, 1.7, 4] {
+            let p = plan(tall, .r3x2, FreeCrop(x: 0.4, y: -0.5, zoom: zoom, tilt: tilt, turns: turns))
+            XCTAssertEqual(p.landed(p.hold(p.photo)), FreeCrop(x: 0.4, y: -0.5, zoom: zoom, tilt: tilt, turns: turns).placed(at: p.hold(p.photo).centre, on: tall, aspect: .r3x2).tidied)
+            guard zoom > 1 else { continue }
+            let held = p.moved(p.hold(p.photo), by: CGSize(width: 14, height: -9)), there = plan(tall, .r3x2, p.landed(held))
+            XCTAssertEqual(there.photo.midX - p.photo.midX, 14, accuracy: 1); XCTAssertEqual(there.photo.midY - p.photo.midY, -9, accuracy: 1)
+        } } }
+        // What's between the fingers stays there.
+        let p = plan(tall, .r3x2), spot = CGPoint(x: p.window.midX + 40, y: p.window.midY - 60)
+        let shown = p.shown(p.pinched(p.hold(p.photo), by: 2, at: spot))
+        XCTAssertEqual(shown.photo.width, p.photo.width * 2, accuracy: 0.1)
+        XCTAssertEqual((spot.x - shown.photo.minX) / shown.photo.width, (spot.x - p.photo.minX) / p.photo.width, accuracy: 0.001)
+        XCTAssertEqual((spot.y - shown.photo.minY) / shown.photo.height, (spot.y - p.photo.minY) / p.photo.height, accuracy: 0.001)
+        // Past the ends it gives, and comes back.
+        let far = p.moved(p.hold(p.photo), by: CGSize(width: 900, height: 0)), seen = p.shown(far)
+        XCTAssertGreaterThan(seen.photo.minX, p.window.minX); XCTAssertLessThan(seen.photo.minX, p.window.minX + 49)
+        XCTAssertEqual(p.landed(far).x, -1, "photo to the right: more of its left"); XCTAssertTrue(p.isPast(far))
+        XCTAssertEqual(p.landed(p.pinched(p.hold(p.photo), by: 0.5, at: spot)).zoom, 1); XCTAssertEqual(p.landed(p.pinched(p.hold(p.photo), by: 9, at: spot)).zoom, FreeCrop.closest)
+        XCTAssertEqual(p.landed(p.hold(p.photo), velocity: CGPoint(x: -5000, y: 0)).x, 1, "thrown, it goes on")
+        XCTAssertEqual(p.landed(p.moved(p.hold(p.photo), by: CGSize(width: 3, height: 0))).x, 0, "it catches in the middle")
+        XCTAssertEqual(CropOverlay.place(FreeCrop()), "Centred"); XCTAssertEqual(CropOverlay.place(FreeCrop(y: 1)), "At the top")
+        XCTAssertEqual(CropOverlay.place(FreeCrop(x: -0.3, zoom: 2)), "2 times closer, 30% towards the left")
+        XCTAssertEqual(CropOverlay.place(FreeCrop(x: 1, turns: 1)), "At the bottom", "as it's seen")
+    }
+
+    /// Closer, tilted and turned, the quick picture and the print are the same piece of the photo.
+    func testACloseTiltedCropIsWhatItWillDevelop() async throws {
+        let app = openApp(), item = try await shoot(app, a), recipe = app.roll.recipe(for: item)
+        var e = app.latestEdit(for: item)
+        e.aspect = .r3x2; e.framing = FreeCrop(x: 0.4, y: -0.5, zoom: 1.8, tilt: 9.4, turns: 1)
+        let picture = try await QuickRoom.print(QuickPrint(e, of: item, recipe: recipe, stock: try XCTUnwrap(e.film(for: item, recipe: recipe))))
+        _ = await app.edit(a, to: e).task.value
+        let after = try XCTUnwrap(app.roll.item(id: a)), print = try XCTUnwrap(UIImage(contentsOfFile: after.url.path)?.cgImage)
+        XCTAssertEqual(Double(print.width) / Double(print.height), 1.5, accuracy: 0.01, "an upright photo, turned")
+        XCTAssertEqual(app.latestEdit(for: after).framing, e.framing)
+        XCTAssertLessThan(difference(try XCTUnwrap(picture.cgImage), print), 2)
     }
 
     func testLightInWords() {

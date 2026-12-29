@@ -8,7 +8,7 @@ extension View {
         scrollContentBackground(.hidden)
             .contentMargins(.top, Space.s, for: .scrollContent)
             .softTop()
-            .background(Theme.body.ignoresSafeArea())
+            .background(Theme.sheet.ignoresSafeArea())
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -41,7 +41,7 @@ extension View {
         } else {
             safeAreaInset(edge: .bottom, spacing: 0) {
                 bar.padding(.top, Space.xl).background {
-                    LinearGradient(colors: [Theme.body.opacity(0), Theme.body.opacity(0.9)], startPoint: .top, endPoint: .bottom).ignoresSafeArea().allowsHitTesting(false)
+                    LinearGradient(colors: [Theme.sheet.opacity(0), Theme.sheet.opacity(0.9)], startPoint: .top, endPoint: .bottom).ignoresSafeArea().allowsHitTesting(false)
                 }
             }
         }
@@ -109,7 +109,7 @@ struct SmallButton: View {
 
     var body: some View {
         Button(action: action) { SmallButtonFace(title: title, tone: tone, busy: busy) }
-            .buttonStyle(.press(0.96)).disabled(busy)
+            .buttonStyle(.press(.key)).disabled(busy)
     }
 }
 

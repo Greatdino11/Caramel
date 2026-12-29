@@ -78,15 +78,21 @@ final class PhotoCell: UICollectionViewCell {
     /// Nil: nothing's being chosen.
     func set(mark new: Bool?, animated: Bool) {
         guard new != mark || !animated else { return }
+        let picked = new == true && mark == false
         mark = new
         ring.image = new == true ? Self.on : Self.off
         ring.isHidden = new == nil || away
         rest(animated)
+        // The tick is stamped on it: from above, and hard.
+        if picked, animated, window != nil, !Motion.isReduced {
+            ring.transform = CGAffineTransform(scaleX: 1.9, y: 1.9); ring.alpha = 0
+            UIView.animate(withDuration: 0.11, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState, .curveEaseIn]) { self.ring.transform = .identity; self.ring.alpha = 1 }
+        }
     }
 
     override var isHighlighted: Bool { didSet { if isHighlighted != oldValue { rest(true) } } }
 
-    /// It gives under the finger, and a chosen one sits back in its place.
+    /// It goes back a little under the finger, stiff as a print is, and a chosen one stays further back.
     private func rest(_ animated: Bool) {
         let scale: CGFloat = (mark == true ? 0.84 : 1) * (isHighlighted ? 0.96 : 1)
         let set = {
@@ -95,7 +101,7 @@ final class PhotoCell: UICollectionViewCell {
             self.photo.alpha = self.isHighlighted ? 0.85 : 1
         }
         guard animated, window != nil, !Motion.isReduced else { set(); return }
-        UIView.animate(springDuration: 0.2, bounce: 0, options: [.allowUserInteraction, .beginFromCurrentState], animations: set)
+        UIView.animate(springDuration: isHighlighted ? 0.12 : 0.24, bounce: 0, options: [.allowUserInteraction, .beginFromCurrentState], animations: set)
     }
 
     /// It has just been developed: it comes up here as it would in the tray.
@@ -194,7 +200,9 @@ struct DayHeader: View {
                     Feedback.selection()
                     if all { choice.ids.subtract(ids) } else { choice.ids.formUnion(ids) }
                 } label: {
-                    Text(all ? "None" : "All").font(Theme.button).foregroundStyle(Theme.caramel).padding(.horizontal, Space.s).fingertip()
+                    // The ticks its photos have. In words it was the same button as the one for the whole roll.
+                    Image(systemName: all ? "checkmark.circle.fill" : "circle").font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(all ? Theme.caramel : Theme.soft).contentTransition(.symbolEffect(.replace)).padding(.horizontal, Space.s).fingertip()
                 }
                 .buttonStyle(.press)
                 .accessibilityLabel(all ? "Choose none of this day" : "Choose all of this day")
@@ -207,4 +215,5 @@ struct DayHeader: View {
 
 enum RollWords {
     static func photos(_ n: Int) -> String { n == 1 ? "1 photo" : "\(n) photos" }
+    static func deleted(_ n: Int) -> String { n == 1 ? "Photo deleted" : "\(n) photos deleted" }
 }

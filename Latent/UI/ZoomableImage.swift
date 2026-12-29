@@ -79,6 +79,7 @@ final class PhotoPage: UIScrollView, UIScrollViewDelegate {
         decelerationRate = .normal
         clipsToBounds = false
         scrollsToTop = false
+        plainEdges()
         addSubview(sheet)
         doubleTap.numberOfTapsRequired = 2
         doubleTap.addTarget(self, action: #selector(doubleTapped))
@@ -164,6 +165,7 @@ final class PhotoPage: UIScrollView, UIScrollViewDelegate {
         if zoomScale != 1 { zoomScale = 1 }
         let size = fitted
         sheet.frame = CGRect(origin: .zero, size: size)
+        sheet.layoutIfNeeded()          // now, along with the page: left for later, the picture itself was there at once
         contentSize = size
         arranging = false
         // Without a photo there's nothing to centre: what's laid on the page instead is placed as on any view.
@@ -274,6 +276,10 @@ final class PhotoPage: UIScrollView, UIScrollViewDelegate {
     }
 
     private func travel(_ work: @escaping () -> Void) {
+        guard !Motion.isReduced else {
+            UIView.transition(with: self, duration: 0.18, options: [.transitionCrossDissolve, .allowUserInteraction], animations: work)
+            return
+        }
         travelling = true
         Self.move(work) { self.travelling = false }
     }
@@ -295,9 +301,8 @@ final class PhotoPage: UIScrollView, UIScrollViewDelegate {
         return super.gestureRecognizerShouldBegin(g)
     }
 
-    /// `Motion.settle` for UIKit, so that both arrive together; without travel when motion is reduced.
-    static func move(_ work: @escaping () -> Void, done: @escaping () -> Void = {}) {
-        guard !Motion.isReduced else { work(); done(); return }
-        UIView.animate(springDuration: Motion.settleTime, bounce: 0, options: [.allowUserInteraction, .beginFromCurrentState], animations: work) { _ in done() }
+    /// `Motion.settle` for UIKit, so that both arrive together. With Reduce Motion as short as can be, but never from one moment to the next.
+    static func move(in seconds: Double? = nil, _ work: @escaping () -> Void, done: @escaping () -> Void = {}) {
+        UIView.animate(springDuration: seconds ?? (Motion.isReduced ? 0.22 : Motion.settleTime), bounce: 0, options: [.allowUserInteraction, .beginFromCurrentState], animations: work) { _ in done() }
     }
 }

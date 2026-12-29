@@ -213,7 +213,18 @@ final class LostEditsTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(FrameEdit.self, from: JSONEncoder().encode(e)), e)
         XCTAssertEqual([after.dial, after.sceneEV, after.iso], [-1, 9, 400]); XCTAssertEqual(after.negativeFormat, 2)
         XCTAssertEqual(after.lightCast, [1, 1, 2]); XCTAssertEqual(after.processZero, true); XCTAssertEqual(after.date, r.date)
+        e.framing = FreeCrop(x: 0.1, y: 0.7, zoom: 2, tilt: -3.2, turns: 3, sideways: true)
+        e.write(to: &after)
+        XCTAssertEqual(FrameEdit(stockID: "coast", recipe: after, blur: 0.9), e); XCTAssertNil(after.cropShift)
+        // Saved and read back too: a whole frame stays whole.
+        let saved = try DevelopOptions.tolerant(from: JSONEncoder().encode(after), defaults: DevelopOptions())
+        XCTAssertNil(saved.aspect); XCTAssertEqual(FrameEdit(stockID: "coast", recipe: saved, blur: 0.9), e)
+        e.aspect = .r1x1; e.write(to: &after)
+        XCTAssertEqual(try DevelopOptions.tolerant(from: JSONEncoder().encode(after), defaults: DevelopOptions()).aspect, .r1x1)
+        e.aspect = nil; e.write(to: &after)
+        XCTAssertEqual(try JSONDecoder().decode(FrameEdit.self, from: JSONEncoder().encode(e)), e)
         plain.write(to: &after)
+        XCTAssertNil(after.crop)
         XCTAssertEqual(FrameEdit(stockID: "honey", recipe: after, blur: 0.9), plain, "and it can all be set back")
     }
 }

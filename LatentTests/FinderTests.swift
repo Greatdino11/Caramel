@@ -78,6 +78,27 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(room(.r16x9).width, 306, accuracy: 0.01)
     }
 
+    /// Nothing round the photos people take most.
+    func testThePhotoFillsTheViewfinder() {
+        for shape in [AspectRatio.r3x2, .r4x3] {
+            let size = CGSize(width: 400, height: 400 / Viewfinder.window(shape)), frame = Viewfinder.frameRect(in: size, aspect: shape)
+            XCTAssertEqual(frame.width, size.width, accuracy: 0.01); XCTAssertEqual(frame.height, size.height, accuracy: 0.01)
+        }
+    }
+
+    /// Whatever the shape, the frame shows the part of the camera's 3:4 picture that the photo will have.
+    func testTheFrameShowsWhatThePhotoWillHave() {
+        for shape in AspectRatio.allCases {
+            let size = CGSize(width: 422, height: 422 / Viewfinder.window(shape))
+            let frame = Viewfinder.frameRect(in: size, aspect: shape), whole = Viewfinder.whole(frame), long = shape.longOverShort
+            XCTAssertEqual(whole.width / whole.height, 0.75, accuracy: 0.0001)
+            XCTAssertEqual(whole.midX, frame.midX, accuracy: 0.01); XCTAssertEqual(whole.midY, frame.midY, accuracy: 0.01)
+            // The largest crop of that shape out of a 3:4 picture.
+            XCTAssertEqual(frame.width / whole.width, min(1, 4 / 3 / long), accuracy: 0.0001, "\(shape)")
+            XCTAssertEqual(frame.height / whole.height, min(1, long / (4.0 / 3)), accuracy: 0.0001, "\(shape)")
+        }
+    }
+
     // MARK: the shutter is free at once
 
     private struct Plate: UIViewRepresentable {
@@ -128,5 +149,65 @@ final class FinderTests: XCTestCase {
             let seconds = try await secondsUntilFree(kind)
             XCTAssertLessThan(seconds, 0.15, "\(kind): still going, but out of the way")      // a plain fade holds it for as long as it lasts
         }
+    }
+}
+
+/// The page of films comes up with the finger, and goes where it's thrown.
+@MainActor
+final class FilmsLiftTests: XCTestCase {
+    /// On its way up it can be taken hold of: it's where it's seen to be, not where it was going, and it's a page like any other afterwards.
+    @MainActor func testThePageIsCaughtWhereItIs() async throws {
+        let films = FilmsLift()
+        films.travel = 500
+        films.drag(to: 200); films.release(at: 200, speed: 900)
+        XCTAssertTrue(films.isOpen); XCTAssertEqual(films.lift, 1)
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertGreaterThan(films.seen, 0.4); XCTAssertLessThan(films.seen, 0.99)
+        films.drag(to: 300)
+        XCTAssertEqual(films.seen, 0.6, accuracy: 0.001); XCTAssertFalse(films.isUp)
+        films.release(at: 300, speed: -900)
+        XCTAssertFalse(films.isOpen)
+        for _ in 0..<200 where films.isOut { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(films.isOut); XCTAssertEqual(films.seen, 0, accuracy: 0.01)
+    }
+
+    func testItFollowsTheFingerAndGivesAtTheTop() {
+        XCTAssertEqual(FilmsLift.place(0, travel: 500), 0); XCTAssertEqual(FilmsLift.place(-40, travel: 500), 0)
+        XCTAssertEqual(FilmsLift.place(250, travel: 500), 0.5, accuracy: 0.001); XCTAssertEqual(FilmsLift.place(500, travel: 500), 1)
+        let past = FilmsLift.place(700, travel: 500)
+        XCTAssertGreaterThan(past, 1); XCTAssertLessThan(past, 1.05)
+    }
+
+    func testItGoesWhereItIsThrown() {
+        func opens(_ up: CGFloat, _ speed: CGFloat, _ was: Bool = false) -> Bool { FilmsLift.opens(from: up, speed: speed, travel: 560, wasOpen: was) }
+        XCTAssertFalse(opens(30, 0)); XCTAssertTrue(opens(200, 0)); XCTAssertTrue(opens(60, 1200)); XCTAssertFalse(opens(200, -2500))
+        XCTAssertTrue(opens(540, 0, true)); XCTAssertFalse(opens(400, 0, true)); XCTAssertFalse(opens(530, -1500, true))
+    }
+
+    func testASwipeOpensItOrDropsItBack() async throws {
+        let films = FilmsLift()
+        films.travel = 560
+        films.drag(to: 30)
+        XCTAssertTrue(films.isOut); XCTAssertFalse(films.isOpen, "the camera goes on until it's let go of")
+        films.release(at: 30, speed: 0)
+        for _ in 0..<200 where films.isOut { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(films.isOut); XCTAssertEqual(films.lift, 0)
+        films.drag(to: 300); films.release(at: 300, speed: 400)
+        XCTAssertTrue(films.isOpen); XCTAssertEqual(films.lift, 1)
+        films.drag(to: 300); XCTAssertTrue(films.isGoing)
+        films.drop()                                    // the system took the touch away
+        XCTAssertTrue(films.isOpen); XCTAssertFalse(films.isGoing); XCTAssertEqual(films.lift, 1)
+        films.close(); XCTAssertFalse(films.isOpen)
+    }
+
+    // MARK: focus
+
+    /// A tap is for what was there; what was locked or split stays, and nothing changes in the middle of a photo.
+    func testFocusLetsGoOnlyOfAPlainTap() {
+        XCTAssertTrue(Viewfinder.letsGo(tapped: true, split: false, locked: false, busy: false))
+        XCTAssertFalse(Viewfinder.letsGo(tapped: false, split: false, locked: false, busy: false))
+        XCTAssertFalse(Viewfinder.letsGo(tapped: true, split: true, locked: false, busy: false))
+        XCTAssertFalse(Viewfinder.letsGo(tapped: true, split: false, locked: true, busy: false))
+        XCTAssertFalse(Viewfinder.letsGo(tapped: true, split: false, locked: false, busy: true))
     }
 }

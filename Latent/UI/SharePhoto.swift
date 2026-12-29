@@ -127,8 +127,7 @@ struct SharePhotoSheet: View {
         .padding(.horizontal, Space.edge).padding(.top, Space.xxl).padding(.bottom, Space.s)
         .presentationDetents([.fraction(0.78)])
         .presentationDragIndicator(.visible)
-        .presentationBackground(Theme.body)                 // not glass: the photo is judged on it
-        .presentationCornerRadius(Radius.sheet)
+        .asSheet()                                          // not glass: the photo is judged on it
         .preferredColorScheme(.dark)
         .task(id: item) {
             guard let small = await model.roll.thumbnail(for: item, maxPixel: 1000) else { return }

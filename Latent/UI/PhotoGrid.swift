@@ -201,7 +201,10 @@ final class PhotoGridView: UIView {
             if was.0 == nil { opened = viewing }
             // One that has left the roll may still be in the grid for a moment: there's nothing to go to.
             if viewing == nil, let last = was.0, last == RollView.developingID || model.roll.item(id: last) != nil { bring(last) }
-            each { cell, id in cell.away = isAway(id) }
+            // One that doesn't fly up (Reduce Motion) is faded over: its place is only emptied once that's done, or there'd be a hole first.
+            let late = viewing.flatMap { away.contains($0) ? nil : $0 }
+            each { cell, id in if id != late { cell.away = isAway(id) } }
+            if late != nil { DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.each { cell, id in cell.away = self?.isAway(id) == true } } }
         }
         noteSeen()
     }

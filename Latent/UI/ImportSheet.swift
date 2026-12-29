@@ -28,14 +28,13 @@ struct ImportSheet: View {
         .safeAreaInset(edge: .bottom) {
             PrimaryButton("Develop \(RollWords.photos(picks.count))") { Feedback.selection(); done(chosen, extras) }
                 .padding(.horizontal, Space.edge).padding(.top, Space.s).padding(.bottom, Space.m)
-                .background(Theme.body)
+                .background(Theme.sheet)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { foot = $0 }
         }
-        .background(Theme.body.ignoresSafeArea())
+        .background(Theme.sheet.ignoresSafeArea())
         .presentationDetents([tall > 0 ? .height(tall + foot) : .medium])       // as tall as what's in it; it scrolls only where the screen is too short
         .presentationDragIndicator(.visible)
-        .presentationBackground(Theme.body)
-        .presentationCornerRadius(Radius.sheet)
+        .asSheet()
         .sheet(isPresented: $choosing) { FilmPicker(current: chosen) { film = $0 } }
         .task { await look() }
     }
@@ -49,7 +48,7 @@ struct ImportSheet: View {
             }
             fan
             Button { choosing = true } label: { filmRow }
-                .buttonStyle(.press(0.98))
+                .buttonStyle(.press)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Film: \(name)")
                 .accessibilityHint("Chooses another film")

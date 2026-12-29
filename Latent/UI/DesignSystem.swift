@@ -22,6 +22,8 @@ enum Theme {
     static let body = Color(red: 0.069, green: 0.063, blue: 0.059)
     /// The camera's own front, and the first page: dark grey with a trace of warmth (the user found brown too bright), light falling from above.
     static let shell = LinearGradient(colors: [Color(red: 0.090, green: 0.082, blue: 0.076), Color(red: 0.062, green: 0.057, blue: 0.053)], startPoint: .top, endPoint: .bottom)
+    /// A sheet lies over the body: a shade nearer, with the light on its upper edge (`asSheet`).
+    static let sheet = Color(red: 0.088, green: 0.081, blue: 0.076)
     static let panel = Color(red: 0.121, green: 0.111, blue: 0.104)
     static let raised = Color(red: 0.188, green: 0.173, blue: 0.162)
     static let line = Color(red: 1, green: 0.95, blue: 0.89).opacity(0.12)
@@ -39,7 +41,7 @@ enum Theme {
     static let heading = Font.system(.subheadline, design: .rounded, weight: .bold)
     static let button = Font.system(.footnote, design: .rounded, weight: .bold)
     static let value = Font.system(.caption, design: .rounded, weight: .bold).monospacedDigit()
-    static let small = Font.system(.caption2, design: .rounded, weight: .bold)
+    static let small = Font.system(.caption, design: .rounded, weight: .bold)
     static let text = Font.subheadline
     static let note = Font.footnote
 
@@ -59,25 +61,35 @@ enum Space {
 }
 
 enum Radius {
-    static let s: CGFloat = 8, m: CGFloat = 14, l: CGFloat = 20, sheet: CGFloat = 30
+    /// `print`: a whole photo, as it lies on a table. The others are for pieces of the camera and small pictures.
+    static let print: CGFloat = 3, s: CGFloat = 8, m: CGFloat = 14, l: CGFloat = 20, sheet: CGFloat = 30
     /// The icon's piece of caramel: its corner, for a side this long. Always `.continuous`.
     static func candy(_ side: CGFloat) -> CGFloat { side * 0.285 }
 }
 
 // MARK: - Motion
 
-/// Springs, so that anything moving can be caught, turned round and thrown. Bounce only where something was thrown or let go.
+/// How long things take and how they stop. It follows from what they are: a control is there at once, the camera's body is heavy, a photo glides. None of
+/// them goes past its place; what does is loose or soft, and says so where it's made (`Rocking`, `Splat`, the meter's needle).
 enum Motion {
     /// Under the finger.
-    static let press = Animation.spring(duration: 0.16, bounce: 0)
-    /// A choice changing: chips, switches, tabs.
-    static let snap = Animation.spring(duration: 0.28, bounce: 0)
-    /// Something travelling, or coming to rest after a throw.
-    static let move = Animation.spring(duration: 0.38, bounce: 0.14)
-    /// A photo flying between where it lives and the whole screen.
-    static let hero = Animation.spring(duration: 0.42, bounce: 0.10)
+    static let press = Animation.easeOut(duration: 0.05)
+    /// A choice changing, a row making room: there, and nothing more. What moves with Reduce Motion moves on this.
+    static let quiet = Animation.spring(duration: 0.22, bounce: 0)
+    /// A photo, or a page of them: it glides, and lies down.
+    static let glide = Animation.spring(duration: 0.40, bounce: 0)
+    /// Parts of the camera with some weight (the drum, the finder's blades, the other camera): slow to set off, braked to a stop.
+    static var heavy: Animation { isReduced ? quiet : .timingCurve(0.55, 0, 0.12, 1, duration: 0.36) }
+    /// A drop of caramel falling from the island: see `Splat`.
+    static let drop = Animation.spring(duration: 0.34, bounce: 0.18)
+    /// A new photo growing out of its slot: like something that's filled, not thrown.
+    static let swell = Animation.spring(duration: 0.55, bounce: 0.12)
+    /// Leaving for good: faster and faster.
+    static let away = Animation.easeIn(duration: 0.15)
     /// Appearing and disappearing without going anywhere.
     static let fade = Animation.easeOut(duration: 0.18)
+    /// One set of controls making way for another in the same place: the first is gone before the second is there to read.
+    static let swapOut = Animation.easeOut(duration: 0.08), swapIn = Animation.easeOut(duration: 0.16).delay(0.10)
     /// A print coming up in the tray.
     static let develop = Animation.timingCurve(0.22, 0.4, 0.3, 1, duration: 2.6)
 
@@ -85,8 +97,12 @@ enum Motion {
         #if DEBUG
         if let pretended { return pretended }
         #endif
-        return UIAccessibility.isReduceMotionEnabled
+        return isReducedByPhone && !anyway
     }
+    /// Reduce Motion is on in the iPhone's settings.
+    static var isReducedByPhone: Bool { UIAccessibility.isReduceMotionEnabled }
+    /// `Preferences.fullMotion`: they want it calm everywhere else, and Caramel moving.
+    nonisolated(unsafe) static var anyway = UserDefaults.standard.bool(forKey: "fullMotion")
     #if DEBUG
     /// For the tests, which can't change the setting.
     nonisolated(unsafe) static var pretended: Bool?
@@ -109,23 +125,35 @@ enum Motion {
     }
 }
 
-// MARK: - Pieces
+extension AnyTransition {
+    /// Takes the place of something, or gives it up: see `Motion.swapOut`.
+    static var swap: AnyTransition { .asymmetric(insertion: .opacity.animation(Motion.swapIn), removal: .opacity.animation(Motion.swapOut)) }
+}
 
-/// Every button: it gives under the finger at once.
-struct PressStyle: ButtonStyle {
-    var scale: CGFloat = 0.94
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed && !Motion.isReduced ? scale : 1)
-            .opacity(configuration.isPressed ? 0.75 : 1)
-            .animation(Motion.press, value: configuration.isPressed)
+extension View {
+    /// The ground every sheet has.
+    func asSheet() -> some View {
+        overlay(alignment: .top) { SheetEdge() }.presentationBackground(Theme.sheet).presentationCornerRadius(Radius.sheet)
+    }
+
+    /// The frame round a picture that's the chosen one: always this one. `radius` is the picture's own.
+    func chosenRing(_ on: Bool, radius: CGFloat) -> some View {
+        overlay { RoundedRectangle(cornerRadius: radius + 2.5, style: .continuous).stroke(Theme.caramel, lineWidth: 2).padding(-2.5).opacity(on ? 1 : 0) }
     }
 }
 
-extension ButtonStyle where Self == PressStyle {
-    static var press: PressStyle { PressStyle() }
-    static func press(_ scale: CGFloat) -> PressStyle { PressStyle(scale: scale) }
+/// The light along the upper edge of a sheet.
+struct SheetEdge: View {
+    var body: some View {
+        UnevenRoundedRectangle(topLeadingRadius: Radius.sheet, topTrailingRadius: Radius.sheet, style: .continuous)
+            .strokeBorder(Theme.cream.opacity(0.20), lineWidth: 0.75)
+            .frame(height: 120)
+            .mask(LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.5)))
+            .ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
+    }
 }
+
+// MARK: - Pieces
 
 /// The main thing to do on a sheet.
 struct PrimaryButton: View {
@@ -143,9 +171,9 @@ struct PrimaryButton: View {
             }
             .foregroundStyle(Theme.cocoa)
             .frame(maxWidth: .infinity, minHeight: 54)
-            .background { Capsule().fill(Theme.candy.shadow(.inner(color: .white.opacity(0.45), radius: 1, y: 1.5)).shadow(.inner(color: Theme.cocoa.opacity(0.25), radius: 3, y: -2))) }
+            .contentShape(Capsule())
         }
-        .buttonStyle(.press(0.97))
+        .buttonStyle(ToffeeStyle(fill: Theme.candy.shadow(.inner(color: .white.opacity(0.45), radius: 1, y: 1.5)).shadow(.inner(color: Theme.cocoa.opacity(0.25), radius: 3, y: -2))))
         .disabled(busy)
     }
 }
@@ -155,9 +183,11 @@ extension View {
     /// smoked toffee where it doesn't. Caramel glass means on. Never on the camera's body, where there's nothing to see through it, never on a photo's
     /// own content, and never one on top of another. The app is always dark, so words on glass stay light: it's smoked just enough for them to be read over a
     /// white sky. Several together go in a `GlassGroup`.
-    @ViewBuilder func floating(in shape: some Shape = Capsule(), on: Bool = false) -> some View {
+    /// `soft`: it gives and springs under the finger, as iOS has it. Only what the camera says does; on every button it was the same jelly everywhere.
+    @ViewBuilder func floating(in shape: some Shape = Capsule(), on: Bool = false, soft: Bool = false) -> some View {
         if #available(iOS 26, *) {
-            glassEffect(on ? .regular.tint(Theme.caramel.opacity(0.9)).interactive() : .regular.tint(.black.opacity(0.36)).interactive(), in: shape)
+            let glass = on ? Glass.regular.tint(Theme.caramel.opacity(0.9)) : Glass.regular.tint(.black.opacity(0.36))
+            glassEffect(soft ? glass.interactive() : glass, in: shape)
         } else {
             background(on ? AnyShapeStyle(Theme.caramel) : AnyShapeStyle(Theme.body.opacity(0.72)), in: shape)
                 .overlay(shape.stroke(.white.opacity(on ? 0 : 0.10), lineWidth: 0.5))
@@ -176,9 +206,11 @@ extension View {
 
     /// On the camera's body there's only so much room: text grows, but not without end.
     func deckType() -> some View { dynamicTypeSize(...DynamicTypeSize.xxLarge) }
+    /// The lines of words there: they have the width of the screen, so they go on growing to where it's full.
+    func deckLine() -> some View { dynamicTypeSize(...DynamicTypeSize.accessibility2) }
 
     /// Turns what's on the camera's body the right way up when the phone is held sideways.
-    func upright(_ angle: Angle) -> some View { rotationEffect(angle).animation(Motion.snap, value: angle) }
+    func upright(_ angle: Angle) -> some View { rotationEffect(angle).animation(Motion.quiet, value: angle) }
 }
 
 /// Pieces of glass near each other are drawn as one, so they look alike and can flow together. `spacing`: how near before they do.

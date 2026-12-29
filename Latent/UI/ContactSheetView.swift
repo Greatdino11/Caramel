@@ -26,7 +26,7 @@ struct ContactSheetView: View {
             .padding(.horizontal, Space.edge).padding(.top, Space.l).padding(.bottom, Space.s)
 
             ZStack {
-                Theme.body
+                Theme.sheet
                 if let image {
                     if up { ZoomableImage(image: image, zoomed: $zoomed) }
                     else { Image(uiImage: image).resizable().scaledToFit().develop(progress) }
@@ -38,7 +38,7 @@ struct ContactSheetView: View {
             .clipShape(RoundedRectangle(cornerRadius: Radius.m, style: .continuous))
             .padding(.horizontal, Space.m)
             .contentShape(Rectangle())
-            .simultaneousGesture(TapGesture().onEnded { if !up { come(Motion.snap) } })
+            .simultaneousGesture(TapGesture().onEnded { if !up { come(Motion.quiet) } })
 
             if let line = problem ?? model.sheets.note {
                 Text(line).font(Theme.note).foregroundStyle(Theme.soft).multilineTextAlignment(.center)
@@ -50,7 +50,7 @@ struct ContactSheetView: View {
                         .frame(maxWidth: .infinity, minHeight: 54)
                         .background(Theme.panel.shadow(Theme.rim), in: Capsule())
                 }
-                .buttonStyle(.press(0.97))
+                .buttonStyle(.press(.key))
                 Button(action: save) {
                     HStack(spacing: Space.s) {
                         if saving == .busy { ProgressView().tint(Theme.cocoa) } else {
@@ -67,18 +67,17 @@ struct ContactSheetView: View {
                         }
                     }
                 }
-                .buttonStyle(.press(0.97))
+                .buttonStyle(.press(.key))
                 .disabled(saving != .not)
                 .accessibilityLabel(saving == .done ? "Saved to Photos" : "Save to Photos")
             }
             .lineLimit(1).minimumScaleFactor(0.7)
             .padding(.horizontal, Space.edge).padding(.top, Space.l).padding(.bottom, Space.m)
         }
-        .animation(Motion.snap, value: saving)
-        .background(Theme.body.ignoresSafeArea())
+        .animation(Motion.quiet, value: saving)
+        .background(Theme.sheet.ignoresSafeArea())
         .presentationDragIndicator(.visible)
-        .presentationBackground(Theme.body)
-        .presentationCornerRadius(Radius.sheet)
+        .asSheet()
         .interactiveDismissDisabled(zoomed)             // moving round the sheet mustn't put it away
         .task(id: url) {
             let url = url

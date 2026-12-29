@@ -162,7 +162,7 @@ final class RollLayout: UICollectionViewLayout {
     override func finalLayoutAttributesForDisappearingItem(at path: IndexPath) -> UICollectionViewLayoutAttributes? { sunk(super.finalLayoutAttributesForDisappearingItem(at: path)) }
     private func sunk(_ a: UICollectionViewLayoutAttributes?) -> UICollectionViewLayoutAttributes? {
         guard let a = a?.copy() as? UICollectionViewLayoutAttributes else { return nil }
-        if a.alpha == 0, !UIAccessibility.isReduceMotionEnabled { a.transform = CGAffineTransform(scaleX: 0.8, y: 0.8) }
+        if a.alpha == 0, !Motion.isReduced { a.transform = CGAffineTransform(scaleX: 0.6, y: 0.6) }
         return a
     }
 }
