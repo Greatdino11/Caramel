@@ -95,8 +95,9 @@ enum LUT {
             y = RGB(red, green, blue)
             y = keepHighlightColour(y, scene: c, s)
         }
-        let l = luma(y)
-        y += s.shadowTint * ((1 - l) * (1 - l)) + s.highlightTint * (l * l)
+        let l = luma(y), dark: Double = (1 - l) * (1 - l), light: Double = l * l
+        let shadows: RGB = s.shadowTint * dark, highlights: RGB = s.highlightTint * light        // in steps for the same reason
+        y += shadows + highlights
         return clamp(y)
     }
 
